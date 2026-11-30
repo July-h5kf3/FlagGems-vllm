@@ -1402,7 +1402,7 @@ def stage4_chunk_pair_combined128(
     return w, u
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["T", "B"])
 def _transpose_gate_beta_kernel(
     g,
     beta,
@@ -1456,7 +1456,7 @@ def _transpose_gate_beta_kernel(
     tl.store(output_beta, tl.trans(beta_tile), boundary_check=(1,))
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["T", "B"])
 def _transpose_cumsum_output_kernel(
     g_transposed,
     g,
@@ -1642,7 +1642,6 @@ def _chunk_gated_delta_rule_fwd_stage0_4_one_tile(
     # 处理单个 (序列, head, chunk) tile —— 与原实现逐 tile 的计算完全一致，只是抽成
     # helper 供 chunk-parallel grid 调用，且不改动内部数值逻辑。
     o_t = tl.arange(0, BT)
-    o_t_f = o_t.to(tl.float32)
     global_t = i_t * BT + o_t
     mask_t = global_t < T_local
 
@@ -1686,29 +1685,28 @@ def _chunk_gated_delta_rule_fwd_stage0_4_one_tile(
             (BT, BK),
             (1, 0),
         )
-        b_k = tl.load(p_k, boundary_check=(0, 1))
+        b_k = tl.load(p_k, boundary_check=(0, 1), padding_option="zero")
+        # Zero out-of-range rows before tl.dot so b_A has exact 0.0 on padded
+        # rows/cols without applying an arange-based tl.where mask to b_A
+        # right before tle.dsa.extract_slice (FlagTree 0.7.2a1's extract_slice
+        # bubble-up pass miscompiles sliced tl.arange ranges to zeros).
+        b_k = tl.where(mask_t[:, None], b_k, 0.0)
         b_A += tl.dot(b_k, tl.trans(b_k))
 
     if USE_G:
         b_A *= safe_exp(b_g[:, None] - b_g[None, :])
     b_A *= b_beta[:, None]
-    # Strictly-lower AND both indices in-range. The validity mask (mask_t) is
-    # essential: on tail chunks the b_k boundary padding can be garbage/NaN,
-    # so dot(b_k, b_kᵀ) leaves NaN in padded rows; without zeroing them here
-    # the NaN would propagate through the triangular inverse into valid rows.
-    b_A = tl.where(
-        (o_t_f[:, None] > o_t_f[None, :]) & mask_t[:, None] & mask_t[None, :],
-        b_A,
-        0.0,
-    )
 
     # -------------------------------------------------------------- #
     # Stage 4: A_inv = (I + A)^-1 via 16x16-blocked triangular inversion.
+    # Off-diagonal blocks extracted below (A_10, A_32, A_21_32) are strictly
+    # lower triangular by position; diagonal blocks apply the strictly-lower
+    # mask after extract_slice.
     # -------------------------------------------------------------- #
     BC: tl.constexpr = 16
     NB: tl.constexpr = BT // BC
 
-    # (a) gather the NB strictly-lower 16x16 diagonal blocks of A
+    # (a) gather the NB 16x16 diagonal blocks of A
     b_D = tl.zeros([NB, BC, BC], dtype=tl.float32)
     for bi in range(NB):
         d_blk = tle.dsa.extract_slice(b_A, (bi * BC, bi * BC), (BC, BC), (1, 1))
@@ -1728,6 +1726,7 @@ def _chunk_gated_delta_rule_fwd_stage0_4_one_tile(
     for i in range(1, BC):
         row_i = -tle.dsa.extract_slice(local_ori, (i, 0), (1, BC * NB), (BC * NB, 1))
         b_a = tl.reshape(row_i, (NB, BC))
+        b_a = tl.where((o_c < i)[None, :], b_a, 0.0)
         dot_i = tl.sum(tl.trans(b_a[:, :, None] * b_D, (1, 0, 2)), 0)
         b_a = b_a + dot_i
         b_D = tle.dsa.insert_slice(
@@ -2097,11 +2096,10 @@ def chunk_gated_delta_rule_fwd_stage0_4(
     # 事后 permute 回 [B,T,H] 交给下游。
     g_cumsum_out = torch.empty_like(g_perm, dtype=torch.float32)
 
-    # BK=128 让 K=128 的 KKT / w 走单次大 dot（cube 利用率更高），对齐独立
-    # chunk_scaled_dot_kkt 的 BK=128；若因 UB 压力（[BT,128] fp32 tile）复发溢出
-    # 可回退到 64。BV 同理但 V 常见 64/128。
-    BK = min(triton.next_power_of_2(K), 128)
-    BV = min(triton.next_power_of_2(V), 128)
+    # Cap BK/BV at 64: [BT, 128] FP32 tiles exceed Ascend 910B's 192 KB UB under
+    # CANN 9.0.0 with FlagTree 0.7.2a1+ (runtime VEC UB out-of-bounds 507015).
+    BK = min(triton.next_power_of_2(K), 64)
+    BV = min(triton.next_power_of_2(V), 64)
 
     # Fixed-length mode has an exact tile count. For packed mode,
     # ceil(total_T / BT) + N - 1 is an upper bound on the sum of per-sequence
@@ -2134,7 +2132,9 @@ def chunk_gated_delta_rule_fwd_stage0_4(
             BT=BT,
             BK=BK,
             BV=BV,
-            JOINT_UW=K == 128 and V == 128,
+            # Keep U and W dots separate: the joint [64, 256] tile overflows
+            # Ascend 910B's 192 KB UB under CANN 9.0.0 and breaks bf16/fp16.
+            JOINT_UW=False,
             num_warps=8,
             num_stages=1,
         )

@@ -5,6 +5,7 @@
 import hashlib
 import logging
 import math
+import re
 import shutil
 import subprocess
 import tempfile
@@ -110,18 +111,18 @@ def prepare_decode_kernel(
             tl.store(beta_out + rows, beta, rows < TOTAL)
 
 
-@triton.jit(do_not_specialize=["TOTAL"])
+@triton.jit(do_not_specialize=["K", "V", "TOTAL", "TRANSPOSE"])
 def transform_state_kernel(
     source,
     target,
     scales,
-    K: tl.constexpr,
-    V: tl.constexpr,
+    K,
+    V,
     TOTAL,
     BK: tl.constexpr,
     BV: tl.constexpr,
     DEQUANTIZE: tl.constexpr,
-    TRANSPOSE: tl.constexpr,
+    TRANSPOSE,
 ):
     for task in range(tl.program_id(0), TOTAL, tl.num_programs(0)):
         group = (task // tl.cdiv(V, BV)).to(tl.int64)
@@ -130,7 +131,7 @@ def transform_state_kernel(
         offsets = (group * V + column[:, None]) * K + reduction[None, :]
         transposed = (group * K + reduction[None, :]) * V + column[:, None]
         mask = (column[:, None] < V) & (reduction[None, :] < K)
-        source_offsets = transposed if TRANSPOSE else offsets
+        source_offsets = tl.where(TRANSPOSE != 0, transposed, offsets)
         values = tl.load(source + source_offsets, mask, 0).to(tl.float32)
         if DEQUANTIZE:
             scale = tl.load(scales + group * V + column, column < V, 0)
@@ -155,8 +156,8 @@ def normalize_qk_kernel(q, k, q_out, k_out, ROWS, K: tl.constexpr, BK: tl.conste
         tl.store(k_out + offsets, key, mask)
 
 
-@triton.jit
-def cast_metadata_kernel(source, target, N: tl.constexpr, BLOCK: tl.constexpr):
+@triton.jit(do_not_specialize=["N"])
+def cast_metadata_kernel(source, target, N, BLOCK: tl.constexpr):
     offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     tl.store(
         target + offsets,
@@ -200,7 +201,7 @@ def quantize_gdn_state_int8(state: torch.Tensor) -> tuple[torch.Tensor, torch.Te
             triton.next_power_of_2(reduction),
             16,
             False,
-            False,
+            0,
         )
     return output, scales
 
@@ -222,6 +223,9 @@ _GDN_CAST_SOURCE = r"""
 // Copyright 2026 FlagOS Contributors
 // SPDX-License-Identifier: Apache-2.0
 #include <stdint.h>
+#ifndef __aicore__
+#define __aicore__ [aicore]
+#endif
 using namespace __cce_scalar;
 
 template <typename T> struct MemRef1D {
@@ -266,11 +270,22 @@ _GDN_CAST_DIGEST = tl.constexpr(
 
 @lru_cache(maxsize=1)
 def native_word_cast_available():
-    return (
+    if not (
         tle is not None
         and NPUUtils().get_arch().startswith("Ascend910B")
         and shutil.which("ccec") is not None
+    ):
+        return False
+    bishengir_opt = shutil.which("bishengir-opt")
+    if bishengir_opt is None:
+        return False
+    # FlagTree's hivm.hir.custom encoding requires bishengir-opt >= 1.2 (CANN 9.1+);
+    # CANN 9.0.0's bishengir-opt 1.1.0 rejects its operandSegmentSizes attribute.
+    output = subprocess.check_output(
+        [bishengir_opt, "--version"], stderr=subprocess.STDOUT, text=True
     )
+    match = re.search(r"bishengir-opt\s+(\d+)\.(\d+)", output)
+    return match is not None and (int(match.group(1)), int(match.group(2))) >= (1, 2)
 
 
 @lru_cache(maxsize=1)
@@ -576,8 +591,6 @@ def gdn_w8a16_int8(
         raise ValueError("all buffers must be contiguous")
     if not tokens:
         return out, state_int8
-    block_v = 128 if reduction == columns == 128 else 16
-    total = tokens * heads * triton.cdiv(columns, block_v)
     # Shared normalization/gating amortizes its extra launch on larger batches.
     prepared = reduction == columns == 128 and tokens >= 16
     with torch_device_fn.device(query.device):
@@ -589,6 +602,13 @@ def gdn_w8a16_int8(
             and state_int8.storage_offset() % 4 == 0
             and native_word_cast_available()
         )
+        # Without the native bitcode cast, arith.fptosi needs an extra UB
+        # temporary that overflows 192 KB at block_v=128; block_v=64 fits cleanly.
+        if reduction == columns == 128:
+            block_v = 128 if word_cast else 64
+        else:
+            block_v = 16
+        total = tokens * heads * triton.cdiv(columns, block_v)
         if prepared:
             normalized_q = torch.empty(
                 (tokens, query_heads, reduction),
@@ -939,7 +959,7 @@ def chunk_gated_delta_rule_w8a16_int8(
             reduction,
             16,
             True,
-            False,
+            0,
         )
         if use_qk_l2norm_in_kernel:
             q_norm, k_norm = torch.empty_like(q), torch.empty_like(k)
@@ -988,6 +1008,6 @@ def chunk_gated_delta_rule_w8a16_int8(
             reduction,
             16,
             False,
-            True,
+            1,
         )
     return output, state_int8
