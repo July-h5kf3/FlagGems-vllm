@@ -73,7 +73,7 @@ ascend = [
 metax = [
     "vllm==0.32.0+flagos",
     # Rebuilt against the C550 QA SDK; supplied by the QA wheelhouse.
-    "vllm-metax==0.32.0+optest1.maca3.8.1.3.torch2.10.0",
+    "vllm-metax==0.32.0+optest3.maca3.8.1.3.torch2.10.0",
     "deep-gemm==0.2.0+maca0.4.9.2",
     "mctlassEx==0.1.1+metax3.8.1.0torch2.10",
     "numpy==2.2.6",
