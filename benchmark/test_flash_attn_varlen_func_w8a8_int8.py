@@ -29,6 +29,10 @@ from .consts import BenchLevel
 from .test_flash_attn_varlen_func import FlashAttnVarlenBenchmark
 
 try:
+    from vllm.plugins import load_general_plugins
+
+    # Bind the platform's native provider before importing the vLLM wrapper.
+    load_general_plugins()
     from vllm.vllm_flash_attn.flash_attn_interface import (
         flash_attn_varlen_func as vllm_flash_attn_varlen_func,
     )
