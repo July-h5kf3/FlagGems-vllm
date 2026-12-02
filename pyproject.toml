@@ -139,14 +139,14 @@ mthreads = [
 
 thead = [
     "vllm==0.32.0+flagos",
-    "deep-gemm @ https://pkg.flytiger-eco.com/artifactory/pypi_generic/deep_gemm/1.1.0+v1.1.0.ppu2.2.1/deep_gemm-1.1.0+cu130torch2.13.0ubuntu2404oe-cp312-cp312-linux_x86_64.whl#sha256=e42a871992a434fe102e0a3a8a72b4da4b3b9be1197368cfbc990c635a751404",
-    "flash-mla @ https://pkg.flytiger-eco.com/artifactory/pypi_generic/flash_mla/2.1.0+v1.1.0.ppu2.2.1/flash_mla-2.1.0+cu130torch2.13.0ubuntu2404oe-cp312-cp312-linux_x86_64.whl#sha256=c7da086f5c406f8292285fe26e963f048d2f319bfa5a971569e303317d892507",
-    "pla @ https://pkg.flytiger-eco.com/artifactory/pypi_generic/pla/1.0.0+v0.1.0.ppu2.2.0/pla-1.0.0+cu130torch2.13.0ubuntu2404oe-cp312-cp312-linux_x86_64.whl#sha256=591438e54ad63157ea3f4796d11c1bb3584b893a11821252abb9e6dd46d6b3c0",
-    "acext @ https://pkg.flytiger-eco.com/artifactory/pypi_generic/acext/1.1.0+v0.2.0.ppu2.2.0/acext-1.1.0+cu130torch2.13.0ubuntu2404oe-cp312-cp312-linux_x86_64.whl#sha256=558bd7c35c93f96d094fe80845ac8c6afd6e5957da8bff3dc875be4fc2b463bf",
-    "flash-attn @ https://pkg.flytiger-eco.com/artifactory/pypi_generic/flash_attn/2.8.2+v1.0.0.ppu2.2.1/flash_attn-2.8.2+cu130torch2.13.0ubuntu2404oe-cp312-cp312-linux_x86_64.whl#sha256=ef3f1c667de486aadfbb1f6ca775272d67667924198fc6f8e9c15f500e446d0b",
-    "flash-attn-3==3.0.0+v0.2.0.ppu2.2.1",
-    # The SAIL wheel recognizes the audited 0.32.0+flagos QA sources.
-    "vllm-sail==0.32.0+flagos.qa2.ppu2.2.1",
+    "deep-gemm @ https://pkg.flytiger-eco.com/artifactory/pypi_generic/deep_gemm/1.1.0+v0.1.0.ppu2.2.0/deep_gemm-1.1.0+cu130torch2.10.0ubuntu2404oe-cp312-cp312-linux_x86_64.whl#sha256=aede1a4f44b1e9273d2562fd217bf7743087dc817f8e9b92abb9a9cb6d905d37",
+    "flash-mla @ https://pkg.flytiger-eco.com/artifactory/pypi_generic/flash_mla/2.0.0+v0.1.0.ppu2.1.1/flash_mla-2.0.0+cu130torch2.10.0ubuntu2404oe-cp312-cp312-linux_x86_64.whl#sha256=0a879b7392593526452b68dd71b78595b53b943907bb9d09ef23d35bb677a4c7",
+    "pla @ https://pkg.flytiger-eco.com/artifactory/pypi_generic/pla/1.0.0+v0.1.0.ppu2.2.0/pla-1.0.0+cu130torch2.10.0ubuntu2404oe-cp312-cp312-linux_x86_64.whl#sha256=8d254f6cb26d47e9ca9e666f680fb3493869c248f4d8f99c841a926bb3e4b37e",
+    "acext @ https://pkg.flytiger-eco.com/artifactory/pypi_generic/acext/1.1.0+v0.1.0.ppu2.1.1/acext-1.1.0+cu130torch2.10.0ubuntu2404oe-cp312-cp312-linux_x86_64.whl#sha256=ac792c7d751ef27e3344ca97cc65a56e0643ed2b762c316684dc539f0305c658",
+    "flash-attn @ https://pkg.flytiger-eco.com/artifactory/pypi_generic/flash_attn/2.8.2+v0.1.0.ppu2.1.1/flash_attn-2.8.2+cu130torch2.10.0ubuntu2404oe-cp312-cp312-linux_x86_64.whl#sha256=f7825aba6426c69e3b71be56a15e52675bdf95fba189f3b013f6356ea80d896b",
+    "flash-attn-3==2.8.2+v0.1.0.ppu2.1.1",
+    # The SAIL wheel targets Torch 2.10 / PPU SDK 2.1.0 and recognizes the audited 0.32.0+flagos sources.
+    "vllm-sail==0.32.0+flagos.qa2.ppu2.1.0",
     "scikit-learn>=1.5,<2.0",
     "xgboost==3.2.0; python_version < '3.12'",
     "xgboost==3.3.0; python_version >= '3.12'",
@@ -222,7 +222,6 @@ flash-mla = [
 flash-attn-3 = [
     { index = "metax", extra = "metax" },
     { index = "mthreads", extra = "mthreads" },
-    { index = "thead", extra = "thead" },
 ]
 flash-attn = [
     { index = "metax", extra = "metax" },
@@ -231,11 +230,6 @@ flash-attn = [
 mctlassex = { index = "metax", extra = "metax" }
 flash-linear-attention-npu-a2 = { index = "ascend", extra = "ascend" }
 flash-mla-fp8 = { git = "https://github.com/meituan-longcat/FlashMLA.git", rev = "a29b228de7f4152f10afc9d3ad1b95dd3aa52ec3", extra = "nvidia" }
-
-[[tool.uv.index]]
-name = "thead"
-url = "https://resource.flagos.net/repository/flagos-pypi-thead/simple"
-explicit = true
 
 [[tool.uv.index]]
 name = "mthreads"
