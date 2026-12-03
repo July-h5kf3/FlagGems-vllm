@@ -12,6 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import importlib
+import importlib.util
+from functools import lru_cache
+
 import torch
 import triton
 import triton.language as tl
@@ -19,9 +23,41 @@ import triton.language.extra.cann.extension as al
 
 from flaggems_vllm.runtime import torch_device_fn
 from flaggems_vllm.runtime.backend._ascend.device import get_device_core_counts
-from flaggems_vllm.runtime.backend._ascend.ops.int8_einsum_fixpipe import (
-    try_fixpipe_int8_einsum,
+
+_REQUIRED_NATIVE_CUBE_OPS = (
+    "HARD_EVENT_M_MTE1",
+    "HARD_EVENT_MTE1_M",
+    "HARD_EVENT_MTE1_MTE2",
+    "HARD_EVENT_MTE2_MTE1",
+    "QUANT_MODE_NO_QUANT",
+    "data_copy_gm2l1_nd2nz",
+    "fixpipe_l0c2gm",
+    "load_data_l12l0a",
+    "load_data_l12l0b",
+    "mmad_s8",
+    "set_flag",
+    "wait_flag",
 )
+
+
+@lru_cache(maxsize=1)
+def _native_cube_ops_available() -> bool:
+    for module_name in (
+        "triton.experimental",
+        "triton.experimental.tle",
+        "triton.experimental.tle.language",
+        "triton.experimental.tle.language.raw",
+        "triton.experimental.tle.language.dsa",
+        "triton.experimental.tle.language.dsa.ascend",
+        "triton.experimental.tle.language.dsa.ascend.custom_ops",
+    ):
+        if importlib.util.find_spec(module_name) is None:
+            return False
+    ascend_ops = importlib.import_module(
+        "triton.experimental.tle.language.dsa.ascend.custom_ops"
+    )
+    exported = vars(ascend_ops)
+    return all(name in exported for name in _REQUIRED_NATIVE_CUBE_OPS)
 
 
 @triton.jit
@@ -399,7 +435,24 @@ def int8_einsum(
                     chunk, chunk.numel(), num_warps=4
                 )
             return out
-        if is_int8 and try_fixpipe_int8_einsum(x, xs, y, ys, out):
+        if (
+            is_int8
+            and output_dtype == torch.bfloat16
+            and (h, r, d, sn) == (1, 4096, 1024, 128)
+            and x.is_contiguous()
+            and y.is_contiguous()
+            and xs.dtype == ys.dtype == torch.float32
+            and xs.is_contiguous()
+            and ys.is_contiguous()
+            and x.data_ptr() % 32 == y.data_ptr() % 32 == 0
+            and _native_cube_ops_available()
+            and torch.npu.get_device_name(x.device).startswith("Ascend910B")
+        ):
+            from flaggems_vllm.runtime.backend._ascend.ops.int8_einsum_grouped import (
+                grouped_int8_einsum,
+            )
+
+            grouped_int8_einsum(x, xs, y, ys, out)
             return out
         # Narrow batches have too little work to occupy the Cube tiles.
         if (
