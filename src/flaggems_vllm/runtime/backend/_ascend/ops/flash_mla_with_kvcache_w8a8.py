@@ -231,10 +231,12 @@ def flash_mla_with_kvcache_w8a8(
                         else 0
                     )
                     words = cores * 2 * window_rows * g_tokens
+                    lse_tmp_words = batch * queries * heads if queries == 2 else 0
                     c, r, p, pv = mla_w8a8.allocate_scratch(
                         device,
                         words,
-                        cores * (4 * window_rows * 512 + 40 + plan_stride),
+                        cores * (4 * window_rows * 512 + 40 + plan_stride)
+                        + lse_tmp_words,
                     )
                     mla_w8a8.launch(
                         mla_w8a8_window.window_pipeline,
