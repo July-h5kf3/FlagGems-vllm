@@ -552,11 +552,14 @@ def _cube_pv_single(
 
 
 @triton.jit
-def _quantize_s8_rint(x_f32):
+def _quantize_s8_rint_f16(x_f16):
     # Lowered by FlagTree PR #1805 directly to vconv_f162s8r (no cast custom op).
-    return tle.dsa.ascend.rint(x_f32.to(tl.float16)).to(
-        tl.int8, overflow_mode="saturate"
-    )
+    return tle.dsa.ascend.rint(x_f16).to(tl.int8, overflow_mode="saturate")
+
+
+@triton.jit
+def _quantize_s8_rint(x_f32):
+    return _quantize_s8_rint_f16(x_f32.to(tl.float16))
 
 
 @triton.jit(do_not_specialize=["TASKS", "WIDTH", "BATCH"])
@@ -602,8 +605,8 @@ def window_pipeline(
     band: tl.constexpr = M // S
     ROW_TILE: tl.constexpr = 16 if (USE_FP16_PV and SUB_M >= 16) else 8
     NUM_TILES: tl.constexpr = SUB_M // ROW_TILE
-    USE_FP16_ACC: tl.constexpr = USE_FP16_PV and SUB_M >= 64
-    COL_TILE: tl.constexpr = 256
+    USE_FP16_ACC: tl.constexpr = USE_FP16_PV
+    COL_TILE: tl.constexpr = 512 if USE_FP16_ACC else 256
     NUM_COLS: tl.constexpr = 512 // COL_TILE
 
     with al.scope(core_mode="cube"):
@@ -877,24 +880,40 @@ def window_pipeline(
                     # Load 6 KS pages into [3, 128] and detect outlier scale.
                     ks_max_v = tl.zeros((1, 64), dtype=tl.float32)
                     ks_sum_v = tl.zeros((1, 64), dtype=tl.float32)
-                    for p in tl.static_range(6):
-                        p_idx = tl.minimum(group * 6 + p, pages - 1)
-                        pg = tl.load(Table + tab_base + p_idx).to(tl.int64)
-                        tok_mask = (p * 64 + offs_64) < visible
-                        ks_p = tl.load(
-                            KS + pg * 64 + offs_64, mask=tok_mask, other=0.0
-                        )[None, :]
-                        tle.dsa.to_buffer(
-                            ks_p,
-                            bind_buffer=tle.dsa.subview(
-                                ks_buf, [p // 2, (p % 2) * 64], [1, 64], [1, 1]
-                            ),
-                        )
-                        if M >= 64:
-                            ks_max_v = tl.maximum(
-                                ks_max_v, ks_p, propagate_nan=tl.PropagateNan.ALL
+                    if visible >= G_TOKENS:
+                        for p in tl.static_range(6):
+                            pg = tl.load(Table + tab_base + group * 6 + p).to(tl.int64)
+                            ks_p = tl.load(KS + pg * 64 + offs_64)[None, :]
+                            tle.dsa.to_buffer(
+                                ks_p,
+                                bind_buffer=tle.dsa.subview(
+                                    ks_buf, [p // 2, (p % 2) * 64], [1, 64], [1, 1]
+                                ),
                             )
-                            ks_sum_v += ks_p
+                            if M >= 64:
+                                ks_max_v = tl.maximum(
+                                    ks_max_v, ks_p, propagate_nan=tl.PropagateNan.ALL
+                                )
+                                ks_sum_v += ks_p
+                    else:
+                        for p in tl.static_range(6):
+                            p_idx = tl.minimum(group * 6 + p, pages - 1)
+                            pg = tl.load(Table + tab_base + p_idx).to(tl.int64)
+                            tok_mask = (p * 64 + offs_64) < visible
+                            ks_p = tl.load(
+                                KS + pg * 64 + offs_64, mask=tok_mask, other=0.0
+                            )[None, :]
+                            tle.dsa.to_buffer(
+                                ks_p,
+                                bind_buffer=tle.dsa.subview(
+                                    ks_buf, [p // 2, (p % 2) * 64], [1, 64], [1, 1]
+                                ),
+                            )
+                            if M >= 64:
+                                ks_max_v = tl.maximum(
+                                    ks_max_v, ks_p, propagate_nan=tl.PropagateNan.ALL
+                                )
+                                ks_sum_v += ks_p
 
                     ks0 = tle.dsa.to_tensor(
                         tle.dsa.subview(ks_buf, [0, 0], [1, 128], [1, 1]),
@@ -919,9 +938,9 @@ def window_pipeline(
                         ks_inv_max = 127.0 / tl.maximum(
                             ks_max_s, 1.0e-30, propagate_nan=tl.PropagateNan.ALL
                         )
-                        ks_s0 = ks0 * ks_inv_max
-                        ks_s1 = ks1 * ks_inv_max
-                        ks_s2 = ks2 * ks_inv_max
+                        ks_s0 = (ks0 * ks_inv_max).to(tl.float16)
+                        ks_s1 = (ks1 * ks_inv_max).to(tl.float16)
+                        ks_s2 = (ks2 * ks_inv_max).to(tl.float16)
 
                     c_sub_base = (slot_idx * M + sub) * G_TOKENS
                     p_hi_base = slot_idx * (2 * M * G_TOKENS) + sub * G_TOKENS
@@ -1018,34 +1037,36 @@ def window_pipeline(
                                 )
 
                             if use_fast_no_lo:
-                                w0 = tl.exp(s0 - safe_local)
-                                t_sum = w0
+                                wh0 = tl.exp((s0 - safe_local).to(tl.float16))
+                                t_sum_h = wh0
                                 tl.store(
                                     P + p_hi_base + row_p_off + offs_128[None, :],
-                                    _quantize_s8_rint(w0 * ks_s0),
+                                    _quantize_s8_rint_f16(wh0 * ks_s0),
                                 )
 
-                                w1 = tl.exp(s1 - safe_local)
-                                t_sum = t_sum + w1
+                                wh1 = tl.exp((s1 - safe_local).to(tl.float16))
+                                t_sum_h = t_sum_h + wh1
                                 tl.store(
                                     P
                                     + p_hi_base
                                     + row_p_off
                                     + (128 + offs_128)[None, :],
-                                    _quantize_s8_rint(w1 * ks_s1),
+                                    _quantize_s8_rint_f16(wh1 * ks_s1),
                                 )
 
-                                w2 = tl.exp(s2 - safe_local)
-                                t_sum = t_sum + w2
+                                wh2 = tl.exp((s2 - safe_local).to(tl.float16))
+                                t_sum_h = t_sum_h + wh2
                                 tl.store(
                                     P
                                     + p_hi_base
                                     + row_p_off
                                     + (256 + offs_128)[None, :],
-                                    _quantize_s8_rint(w2 * ks_s2),
+                                    _quantize_s8_rint_f16(wh2 * ks_s2),
                                 )
 
-                                local_sum = tl.sum(t_sum, axis=1, keep_dims=True)
+                                local_sum = tl.sum(
+                                    t_sum_h.to(tl.float32), axis=1, keep_dims=True
+                                )
                                 l_now = l_prev_scaled + local_sum * beta_t
                                 inv_l_now = 1.0 / tl.maximum(
                                     l_now, 1.0e-30, propagate_nan=tl.PropagateNan.ALL
@@ -1311,40 +1332,60 @@ def window_pipeline(
                                 pv_off = (t_off + offs_r)[:, None] * 512 + (
                                     col * COL_TILE + offs_col
                                 )[None, :]
-                                if USE_FP16_PV:
+                                if USE_FP16_ACC:
+                                    step_h = step_t.to(tl.float16)
+                                    acc_scale_h = acc_scale_t.to(tl.float16)
                                     if prior_lo != 0:
-                                        upd = tl.load(PV_h + pv_hi_base + pv_off).to(
+                                        upd_h = tl.load(
+                                            PV_h + pv_hi_base + pv_off
+                                        ) + tl.load(
+                                            PV_h + pv_lo_base + pv_off
+                                        ) * tl.full(
+                                            (), 1.0 / 127.0, dtype=tl.float16
+                                        )
+                                    else:
+                                        upd_h = tl.load(PV_h + pv_hi_base + pv_off)
+                                    if group == 1:
+                                        acc_new_h = upd_h * step_h
+                                    else:
+                                        acc_prev_h = tle.dsa.to_tensor(
+                                            acc_sv, writable=False
+                                        )
+                                        acc_new_h = (
+                                            acc_prev_h * acc_scale_h + upd_h * step_h
+                                        )
+                                    tle.dsa.to_buffer(acc_new_h, bind_buffer=acc_sv)
+                                else:
+                                    if USE_FP16_PV:
+                                        if prior_lo != 0:
+                                            upd = tl.load(
+                                                PV_h + pv_hi_base + pv_off
+                                            ).to(tl.float32) + tl.load(
+                                                PV_h + pv_lo_base + pv_off
+                                            ).to(
+                                                tl.float32
+                                            ) * (
+                                                1.0 / 127.0
+                                            )
+                                        else:
+                                            upd = tl.load(
+                                                PV_h + pv_hi_base + pv_off
+                                            ).to(tl.float32)
+                                    else:
+                                        upd = tl.load(PV + pv_hi_base + pv_off).to(
                                             tl.float32
-                                        ) + tl.load(PV_h + pv_lo_base + pv_off).to(
+                                        ) + tl.load(PV + pv_lo_base + pv_off).to(
                                             tl.float32
                                         ) * (
                                             1.0 / 127.0
                                         )
+                                    if group == 1:
+                                        acc_new = upd * step_t
                                     else:
-                                        upd = tl.load(PV_h + pv_hi_base + pv_off).to(
-                                            tl.float32
+                                        acc_prev = tle.dsa.to_tensor(
+                                            acc_sv, writable=False
                                         )
-                                else:
-                                    upd = tl.load(PV + pv_hi_base + pv_off).to(
-                                        tl.float32
-                                    ) + tl.load(PV + pv_lo_base + pv_off).to(
-                                        tl.float32
-                                    ) * (
-                                        1.0 / 127.0
-                                    )
-                                if group == 1:
-                                    acc_new = upd * step_t
-                                else:
-                                    acc_prev = tle.dsa.to_tensor(acc_sv, writable=False)
-                                    if USE_FP16_ACC:
-                                        acc_prev = acc_prev.to(tl.float32)
-                                    acc_new = acc_prev * acc_scale_t + upd * step_t
-                                if USE_FP16_ACC:
-                                    tle.dsa.to_buffer(
-                                        acc_new.to(tl.float16),
-                                        bind_buffer=acc_sv,
-                                    )
-                                else:
+                                        acc_new = acc_prev * acc_scale_t + upd * step_t
                                     tle.dsa.to_buffer(
                                         acc_new,
                                         bind_buffer=acc_sv,
@@ -1418,36 +1459,59 @@ def window_pipeline(
                         pv_off = (t_off + offs_r)[:, None] * 512 + (
                             col * COL_TILE + offs_col
                         )[None, :]
-                        if USE_FP16_PV:
+                        if USE_FP16_ACC:
+                            step_h = step_t.to(tl.float16)
+                            acc_scale_h = acc_scale_t.to(tl.float16)
                             if last_lo != 0:
-                                upd = tl.load(PV_h + pv_hi_base + pv_off).to(
-                                    tl.float32
-                                ) + tl.load(PV_h + pv_lo_base + pv_off).to(
-                                    tl.float32
-                                ) * (
-                                    1.0 / 127.0
+                                upd_h = tl.load(PV_h + pv_hi_base + pv_off) + tl.load(
+                                    PV_h + pv_lo_base + pv_off
+                                ) * tl.full((), 1.0 / 127.0, dtype=tl.float16)
+                            else:
+                                upd_h = tl.load(PV_h + pv_hi_base + pv_off)
+                            if groups == 1:
+                                acc_fin_h = upd_h * step_h
+                            else:
+                                acc_prev_h = tle.dsa.to_tensor(acc_sv, writable=False)
+                                acc_fin_h = acc_prev_h * acc_scale_h + upd_h * step_h
+                            if first_empty:
+                                out_val = tl.zeros(
+                                    (ROW_TILE, COL_TILE), dtype=tl.bfloat16
                                 )
                             else:
-                                upd = tl.load(PV_h + pv_hi_base + pv_off).to(tl.float32)
+                                out_val = acc_fin_h.to(tl.float32).to(tl.bfloat16)
                         else:
-                            upd = tl.load(PV + pv_hi_base + pv_off).to(
-                                tl.float32
-                            ) + tl.load(PV + pv_lo_base + pv_off).to(tl.float32) * (
-                                1.0 / 127.0
-                            )
-                        if groups == 1:
-                            acc_new = upd * step_t
-                        else:
-                            acc_prev = tle.dsa.to_tensor(acc_sv, writable=False)
-                            if USE_FP16_ACC:
-                                acc_prev = acc_prev.to(tl.float32)
-                            acc_new = acc_prev * acc_scale_t + upd * step_t
-                        if first_empty:
-                            out_val = tl.zeros((ROW_TILE, COL_TILE), dtype=tl.bfloat16)
-                        elif USE_FP16_PV:
-                            out_val = acc_new.to(tl.bfloat16)
-                        else:
-                            out_val = (acc_new * inv_l).to(tl.bfloat16)
+                            if USE_FP16_PV:
+                                if last_lo != 0:
+                                    upd = tl.load(PV_h + pv_hi_base + pv_off).to(
+                                        tl.float32
+                                    ) + tl.load(PV_h + pv_lo_base + pv_off).to(
+                                        tl.float32
+                                    ) * (
+                                        1.0 / 127.0
+                                    )
+                                else:
+                                    upd = tl.load(PV_h + pv_hi_base + pv_off).to(
+                                        tl.float32
+                                    )
+                            else:
+                                upd = tl.load(PV + pv_hi_base + pv_off).to(
+                                    tl.float32
+                                ) + tl.load(PV + pv_lo_base + pv_off).to(tl.float32) * (
+                                    1.0 / 127.0
+                                )
+                            if groups == 1:
+                                acc_new = upd * step_t
+                            else:
+                                acc_prev = tle.dsa.to_tensor(acc_sv, writable=False)
+                                acc_new = acc_prev * acc_scale_t + upd * step_t
+                            if first_empty:
+                                out_val = tl.zeros(
+                                    (ROW_TILE, COL_TILE), dtype=tl.bfloat16
+                                )
+                            elif USE_FP16_PV:
+                                out_val = acc_new.to(tl.bfloat16)
+                            else:
+                                out_val = (acc_new * inv_l).to(tl.bfloat16)
                         r_idx = row_base + t_off + offs_r
                         tl.store(
                             Out
