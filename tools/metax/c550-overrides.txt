@@ -1,0 +1,3 @@
+# vllm-metax requests +maca; this C550 benchmark environment keeps the
+# generic image's TileLang. The plugin metadata still reports that conflict.
+tilelang==0.1.12+flagos

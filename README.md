@@ -43,6 +43,8 @@ python -m pip install --no-build-isolation -e .
 
 ### Multi-Backend Setup
 
+For C550 comparisons in the generic vLLM 0.32 image, follow the [MetaX C550 benchmark setup](docs/metax-c550-benchmark.md).
+
 `tools/setup.sh` reads the backend registry in
 `src/flaggems_vllm/backends.yaml`, creates a `uv` virtual environment and
 installs the matching torch/vLLM/compiler stack:
