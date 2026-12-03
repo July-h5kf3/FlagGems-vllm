@@ -228,7 +228,10 @@ def test_int8_einsum_validation_and_extremes():
 @pytest.mark.skipif(
     flaggems_vllm.vendor_name != "ascend", reason="Ascend grouped pipeline"
 )
-@pytest.mark.parametrize("batch", [2, 17, 32, 33, 65, 128, 129, 257, 512])
+@pytest.mark.parametrize(
+    "batch",
+    [1, 2, 17, 32, 33, 49, 64, 65, 97, 128, 129, 161, 257, 321, 401, 481, 512],
+)
 @pytest.mark.parametrize("layout", ["contiguous", "aligned_offset", "offset"])
 def test_int8_einsum_grouped_ascend(batch, layout):
     torch.manual_seed(19)
@@ -249,13 +252,14 @@ def test_int8_einsum_grouped_ascend(batch, layout):
 @pytest.mark.skipif(
     flaggems_vllm.vendor_name != "ascend", reason="Ascend grouped pipeline"
 )
-def test_int8_einsum_grouped_cancellation_ascend():
-    x = torch.zeros((129, 1, 4096), dtype=torch.int8, device=flaggems_vllm.device)
+@pytest.mark.parametrize("batch", [1, 40, 129, 321, 512])
+def test_int8_einsum_grouped_cancellation_ascend(batch):
+    x = torch.zeros((batch, 1, 4096), dtype=torch.int8, device=flaggems_vllm.device)
     x[:, :, :128] = 127
     x[:, :, 128:256] = -127
     x[:, :, 128] = -126
     y = torch.full((1, 1024, 4096), 127, dtype=torch.int8, device=x.device)
-    xs = torch.full((129, 1, 32), 1 / 256, device=x.device)
+    xs = torch.full((batch, 1, 32), 1 / 256, device=x.device)
     ys = torch.ones((1, 8, 32), device=x.device)
     out = flaggems_vllm.int8_einsum("bhr,hdr->bhd", x, xs, y, ys)
     expected = torch.full_like(out, 127 / 256)
