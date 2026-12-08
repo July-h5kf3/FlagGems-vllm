@@ -53,6 +53,7 @@ def get_compact_m_upper(
     return _ceil_div(total_q * pack_factor, block_m) + batch_size - 1
 
 
+DIRECT_GENERAL_BUCKET = 0
 DIRECT_DENSE_DECODE_BUCKET = 11
 DIRECT_PAGED_DECODE_BUCKET = 12
 DIRECT_PAGED_PREFILL_BUCKET = 25
@@ -237,6 +238,8 @@ def direct_launch_plan(
     max_seqlen_k: int,
     batch_size: int,
     effective_max_q: int,
+    effective_num_heads: int,
+    num_sms: int,
     is_paged: bool,
     paged_prefill: bool,
     pack_gqa: bool,
@@ -246,10 +249,19 @@ def direct_launch_plan(
     )
     medium_packed_q = is_paged and pack_gqa and effective_max_q > 64
     single_kv_tile = medium_packed_q and max_seqlen_k <= 128
+    # The decode buckets only admit BM16. Multi-row queries without a packed
+    # bucket of their own run faster with BM64 once those tiles fill a wave.
+    long_unpacked_q = (
+        effective_max_q >= 64
+        and (not is_paged or not pack_gqa)
+        and _ceil_div(effective_max_q, 64) * batch_size * effective_num_heads >= num_sms
+    )
     if paged_prefill:
         shape_bucket = DIRECT_PAGED_PREFILL_BUCKET
     elif medium_packed_q:
         shape_bucket = DIRECT_PAGED_PACKED_MEDIUM_BUCKET
+    elif long_unpacked_q:
+        shape_bucket = DIRECT_GENERAL_BUCKET
     elif is_paged:
         shape_bucket = DIRECT_PAGED_DECODE_BUCKET
     else:
@@ -260,7 +272,7 @@ def direct_launch_plan(
 # Bump when candidate policy or compiler lowering invalidates cached timings.
 # This version separates candidates by SM count and includes native N80
 # for wide prefill/Split-KV while retaining conservative lower-SM choices.
-PERSISTENT_AUTOTUNE_POLICY_VERSION = 22
+PERSISTENT_AUTOTUNE_POLICY_VERSION = 23
 PERSISTENT_DEFAULT_BLOCK_M = 128
 PERSISTENT_LPT_HEURISTIC_BLOCK_N = 128
 PERSISTENT_LPT_L2_BYTES = 32 * 1024 * 1024
@@ -391,6 +403,10 @@ def get_active_wgmma_n_candidates(
     """
 
     compact_n = max_active_wgmma_n_for_1p2c(head_dim)
+    # tle.gpu.alloc requires power-of-2 shared-memory shapes; a non-power-of-2
+    # compact N (D256 -> 80) aborts the compiler, so keep only legal extents.
+    if compact_n & (compact_n - 1):
+        return (PERSISTENT_LEGACY_ACTIVE_WGMMA_N,)
     if compact_n == PERSISTENT_MAX_ACTIVE_WGMMA_N:
         return (PERSISTENT_MAX_ACTIVE_WGMMA_N, PERSISTENT_LEGACY_ACTIVE_WGMMA_N)
     if tiled_extent_eligible and compact_n > PERSISTENT_LEGACY_ACTIVE_WGMMA_N:
@@ -551,6 +567,18 @@ def prune_persistent_configs(configs, nargs, **kwargs):
         and block_size in (16, 32)
         and head_dim == 256
     )
+    compact_prefill = (
+        is_paged
+        and paged_kv_non_tma
+        and pack_gqa
+        and not split_kv
+        and block_size == 16
+        and head_dim == 128
+        and is_causal
+        and seqlen_q is not None
+        and seqlen_q >= 256
+        and not (is_local or is_alibi or is_softcap or is_s_aux)
+    )
     wide_paged_prefill_packgqa_ws = (
         paged_prefill_profile
         and not split_kv
@@ -619,7 +647,7 @@ def prune_persistent_configs(configs, nargs, **kwargs):
         if early_cast_p and not tiled_extent:
             return False
         if (stagger_kv or tiled_extent or rescale_o_before_pv) and not (
-            wide_paged_prefill_packgqa_ws or explicit_wide_split_ws
+            wide_paged_prefill_packgqa_ws or explicit_wide_split_ws or compact_prefill
         ):
             return False
         if tiled_extent and (
@@ -685,7 +713,8 @@ def prune_persistent_configs(configs, nargs, **kwargs):
             and pack_gqa
             and config.kwargs["BLOCK_N"] < 128
             and not (
-                decode_packgqa_ws
+                compact_prefill
+                or decode_packgqa_ws
                 or explicit_wide_split_ws
                 or wide_paged_prefill_packgqa_ws
             )
