@@ -195,7 +195,7 @@ def fused_q_kernel(
     USE_BIAS: tl.constexpr,
 ):
     rows: tl.constexpr = N * (IH if PART == 1 else H)
-    columns: tl.constexpr = tl.cdiv(D, BN) if PART == 2 else 1
+    columns: tl.constexpr = (D + BN - 1) // BN if PART == 2 else 1
     row_offsets = tl.arange(0, BR).to(tl.int64)
     for task in range(
         tl.program_id(0), tl.cdiv(rows, BR) * columns, tl.num_programs(0)

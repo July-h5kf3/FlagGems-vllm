@@ -53,6 +53,14 @@ _REQUIRED_TLE = {
     "tile_store": ("value", "index", "src_space"),
 }
 
+_TLE_ACCESSORS = {
+    "make_partition_view": lambda m: m.make_partition_view,
+    "make_gather_scatter_view": lambda m: m.make_gather_scatter_view,
+    "make_strided_view": lambda m: m.make_strided_view,
+    "tile_load": lambda m: m.tile_load,
+    "tile_store": lambda m: m.tile_store,
+}
+
 _DISABLE_VALUES = {"0", "off", "false", "no", "disable", "disabled"}
 
 
@@ -107,7 +115,12 @@ def _probe_tensorview():
 
     missing = []
     for name, required in _REQUIRED_TLE.items():
-        entry = getattr(module, name, None)
+        try:
+            entry = _TLE_ACCESSORS[name](module)
+        except (AttributeError, RuntimeError):
+            # FlagTree 3.6 raises RuntimeError instead of AttributeError when an
+            # optional TLE API is not provided by the active Triton backend.
+            entry = None
         if entry is None:
             missing.append(name)
             continue

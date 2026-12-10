@@ -173,14 +173,9 @@ def fused_inv_rope_int8_quant_kernel(
                     + token * q_stride_token
                     + head_in_group * CHUNKS_PER_HEAD * QUANT_GROUP_SIZE
                 )
-                # hivm.hir.copy requires the pointer rank to match the tile.
-                code_buf = tle.dsa.to_buffer(codes, space=tle.dsa.ascend.UB)
-                with tle.dsa.hint(inter_no_alias=True):
-                    tle.dsa.copy(
-                        code_buf,
-                        q_base + row * QUANT_GROUP_SIZE + col,
-                        [CHUNKS_PER_HEAD, QUANT_GROUP_SIZE],
-                    )
+                # Direct tl.store avoids tle.dsa.to_buffer, whose MLIR-22
+                # bufferization.to_buffer op is rejected by CANN 9.2.1 bishengir-opt.
+                tl.store(q_base + row * QUANT_GROUP_SIZE + col, codes)
                 scale_base = (
                     scale_ptr
                     + group * scale_stride_group

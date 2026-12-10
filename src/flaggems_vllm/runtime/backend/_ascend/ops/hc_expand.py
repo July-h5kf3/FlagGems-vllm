@@ -96,7 +96,7 @@ def _hc_expand_persistent_kernel(
 ):
     pid = tl.program_id(0)
     workers = tl.num_programs(0)
-    hidden_tiles: tl.constexpr = tl.cdiv(H, BLOCK_H)
+    hidden_tiles: tl.constexpr = (H + BLOCK_H - 1) // BLOCK_H
     total_tiles = tl.cdiv(M, BLOCK_R) * hidden_tiles
 
     for tile_id in tl.range(

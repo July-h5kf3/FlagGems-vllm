@@ -54,7 +54,11 @@ def safe_exp(x):
 
 
 MAX_PROGRAMS_PER_LAUNCH = 8192
-SINGLE_KERNEL_MAX_TOTAL_CHUNKS = 13
+# Disable the fused single-kernel stage0_4 path on FlagTree 3.6 / CANN 9.2.1:
+# extracting multiple 16x16 slices from a 64x64 tensor before tl.dot miscompiles
+# on flagtree-ascend-cann9-2-1 0.7.0.dev20261208, whereas the staged pipeline
+# produces accurate results across all sequence lengths.
+SINGLE_KERNEL_MAX_TOTAL_CHUNKS = 0
 GDR_DEFAULT_NUM_AIC = 24
 
 
@@ -1999,8 +2003,9 @@ def chunk_gated_delta_rule_fwd_stage0_4(
         cu_seqlens is not None and max_total_chunks <= SINGLE_KERNEL_MAX_TOTAL_CHUNKS
     )
     # The staged pair pipeline handles any K/V now that stage4 column-blocks
-    # its dots; route all B=1 prefill shapes through it.
-    if B == 1 and not use_single_kernel:
+    # its dots; route all prefill shapes through it whenever the fused single
+    # kernel is disabled.
+    if not use_single_kernel:
         g_cumsum = chunk_local_cumsum(
             g,
             chunk_size=BT,
@@ -2023,7 +2028,7 @@ def chunk_gated_delta_rule_fwd_stage0_4(
             num_stages=1,
         )
 
-        num_chunks = max_total_chunks
+        num_chunks = max_total_chunks if cu_seqlens is not None else triton.cdiv(T, BT)
         a = torch.empty(B, T, H, BT, device=k.device, dtype=torch.float32)
         chunk_scaled_dot_kkt_fwd_kernel[(num_chunks, 1)](
             k=k,

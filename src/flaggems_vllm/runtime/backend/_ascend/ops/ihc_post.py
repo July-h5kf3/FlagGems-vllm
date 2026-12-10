@@ -33,7 +33,7 @@ def _ihc_post_kernel(
     BLOCK_D: tl.constexpr,
     TOKEN_MAJOR: tl.constexpr,
 ):
-    hidden_blocks: tl.constexpr = tl.cdiv(HIDDEN_SIZE, BLOCK_D)
+    hidden_blocks: tl.constexpr = (HIDDEN_SIZE + BLOCK_D - 1) // BLOCK_D
     channels = tl.arange(0, HC_POW2)
     lanes = tl.arange(0, BLOCK_D)
     start = tl.program_id(0).to(tl.int64)

@@ -1287,8 +1287,8 @@ def _conv(
     BLOCK_T: tl.constexpr,
     BLOCK_D: tl.constexpr,
 ):
-    tiles_t: tl.constexpr = tl.cdiv(CHUNK_SIZE, BLOCK_T)
-    tiles_d: tl.constexpr = tl.cdiv(DIM, BLOCK_D)
+    tiles_t: tl.constexpr = (CHUNK_SIZE + BLOCK_T - 1) // BLOCK_T
+    tiles_d: tl.constexpr = (DIM + BLOCK_D - 1) // BLOCK_D
     for tile in range(
         tl.program_id(0).to(tl.int64), COUNT * tiles_t * tiles_d, tl.num_programs(0)
     ):
@@ -2814,8 +2814,8 @@ def _bounded_chunk_bmm(
     BLOCK_SIZE_N: tl.constexpr,
     BLOCK_SIZE_K: tl.constexpr,
 ):
-    tm: tl.constexpr = tl.cdiv(CHUNK, BLOCK_SIZE_M)
-    tn: tl.constexpr = tl.cdiv(CHUNK, BLOCK_SIZE_N)
+    tm: tl.constexpr = (CHUNK + BLOCK_SIZE_M - 1) // BLOCK_SIZE_M
+    tn: tl.constexpr = (CHUNK + BLOCK_SIZE_N - 1) // BLOCK_SIZE_N
     for tile in range(
         tl.program_id(0).to(tl.int64), NC * GROUPS * tm * tn, tl.num_programs(0)
     ):

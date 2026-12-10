@@ -61,6 +61,7 @@ nvidia = [
     "flash-mla-fp8",  # Native per-token FP8 decode reference on Hopper.
 ]
 ascend = [
+    "pandas<3",  # FlagTree Ascend profiler imports pandas with the image's NumPy 1.26.
     "scikit-learn>=1.4,<2.0",
     "xgboost==3.2.0; python_version < '3.12'",
     "xgboost==3.3.0; python_version >= '3.12'",

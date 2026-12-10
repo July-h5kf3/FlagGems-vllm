@@ -32,7 +32,7 @@ try:
     from vllm.v1.attention.ops.flashmla import flash_mla_with_kvcache as cuda_flash_mla
     from vllm.v1.attention.ops.flashmla import get_mla_metadata as cuda_get_mla_metadata
 
-    HAS_CUDA_FLASHMLA = True
+    HAS_CUDA_FLASHMLA = torch.cuda.is_available()
 except ImportError:
     HAS_CUDA_FLASHMLA = False
 

@@ -49,9 +49,9 @@ if HAS_TLE:
             product = tle.dsa.to_tensor(weights_ub, writable=False) * tle.dsa.to_tensor(
                 query_ub, writable=False
             )
-            output_ub = tle.dsa.to_buffer(product * SCALE, space=tle.dsa.ascend.UB)
-            # Current TLE copy lowering uses full tiles; partial writes stay masked.
-            tle.dsa.copy(output_ub, output_ptr + offsets, [BLOCK], inter_no_alias=True)
+            # Direct tl.store avoids tle.dsa.to_buffer, whose MLIR-22
+            # bufferization.to_buffer op is rejected by CANN 9.2.1 bishengir-opt.
+            tl.store(output_ptr + offsets, product * SCALE)
 
     @libentry()
     @triton.jit
