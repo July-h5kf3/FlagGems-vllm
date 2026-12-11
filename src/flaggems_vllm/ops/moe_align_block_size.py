@@ -24,15 +24,18 @@ from flaggems_vllm.utils import has_triton_tle, libentry, libtuner
 
 if has_triton_tle(3, 6, 0):
     try:
+        import triton.experimental.tle as tle_api
         import triton.experimental.tle.language as tle
         import triton.experimental.tle.language.gpu as tleg
 
         HAS_TLE = True
     except ImportError:
+        tle_api = None
         tle = None
         tleg = None
         HAS_TLE = False
 else:
+    tle_api = None
     tle = None
     tleg = None
     HAS_TLE = False
@@ -42,6 +45,13 @@ logger = logging.getLogger(__name__)
 
 TLE_CLUSTER_SIZE = 8
 TLE_BIG_TOKEN_THRESHOLD_TOKENS = 4096
+TLE_COMMON_FEATURES = (
+    "device_mesh",
+    "distributed_barrier",
+    "gpu.alloc",
+    "gpu.local_ptr",
+)
+TLE_CLUSTER_FEATURES = (*TLE_COMMON_FEATURES, "remote", "shard_id")
 _TRITON_ALLOCATOR_INSTALLED = False
 TLE_ATOMIC_WARPS_CONFIGS = [
     triton.Config(kwargs={}, num_warps=4),
@@ -414,6 +424,7 @@ def moe_align_block_size_stage1(
     numel_expert_ids: tl.constexpr,
     block_size_sorted: tl.constexpr,
     block_size_expert: tl.constexpr,
+    SUPPORT_ATOMIC_MASK: tl.constexpr,
 ):
     pid = tl.program_id(0)
 
@@ -432,7 +443,10 @@ def moe_align_block_size_stage1(
     offsets = start_idx + tl.arange(0, tokens_per_thread)
     mask = offsets < numel
     expert_id = tl.load(topk_ids_ptr + offsets, mask=mask, other=0)
-    tl.atomic_add(tokens_cnts_ptr + off_c + expert_id, 1, mask=mask)
+    if not SUPPORT_ATOMIC_MASK:
+        tl.atomic_add(tokens_cnts_ptr + off_c + expert_id, mask.to(tl.int32))
+    else:
+        tl.atomic_add(tokens_cnts_ptr + off_c + expert_id, 1, mask=mask)
 
 
 @triton.jit
@@ -496,6 +510,7 @@ def moe_align_block_size_stage4(
     block_size: tl.constexpr,
     numel,
     tokens_per_thread: tl.constexpr,
+    SUPPORT_ATOMIC_MASK: tl.constexpr,
 ):
     pid = tl.program_id(0)
     start_idx = tl.load(cumsum_ptr + pid)
@@ -509,10 +524,16 @@ def moe_align_block_size_stage4(
 
     offset = tl.arange(0, tokens_per_thread) + start_idx
     mask = offset < numel
-    expert_id = tl.load(topk_ids_ptr + offset, mask=mask)
-    token_idx_in_expert = tl.atomic_add(
-        tokens_cnts_ptr + off_t + expert_id, 1, mask=mask
-    )
+    if not SUPPORT_ATOMIC_MASK:
+        expert_id = tl.load(topk_ids_ptr + offset, mask=mask, other=0)
+        token_idx_in_expert = tl.atomic_add(
+            tokens_cnts_ptr + off_t + expert_id, mask.to(tl.int32)
+        )
+    else:
+        expert_id = tl.load(topk_ids_ptr + offset, mask=mask)
+        token_idx_in_expert = tl.atomic_add(
+            tokens_cnts_ptr + off_t + expert_id, 1, mask=mask
+        )
     rank_post_pad = token_idx_in_expert + tl.load(cumsum_ptr + expert_id, mask=mask)
     tl.store(sorted_token_ids_ptr + rank_post_pad, offset, mask=mask)
 
@@ -525,6 +546,7 @@ def _moe_align_block_size_triton_4stage(
     expert_ids: torch.Tensor,
     num_tokens_post_pad: torch.Tensor,
     workspace=None,
+    SUPPORT_ATOMIC_MASK: bool = True,
 ) -> None:
     """Non-TLE 4-stage pipeline.
 
@@ -535,11 +557,13 @@ def _moe_align_block_size_triton_4stage(
     numel_sorted_token_ids = sorted_token_ids.numel()
     numel_expert_ids = expert_ids.numel()
     grid = (num_experts,)
-    tokens_per_thread = triton.next_power_of_2(ceil_div(numel, num_experts))
+    tokens_per_thread = triton.next_power_of_2(max(1, ceil_div(numel, num_experts)))
     block_size_sorted = triton.next_power_of_2(
-        ceil_div(numel_sorted_token_ids, num_experts)
+        max(1, ceil_div(numel_sorted_token_ids, num_experts))
     )
-    block_size_expert = triton.next_power_of_2(ceil_div(numel_expert_ids, num_experts))
+    block_size_expert = triton.next_power_of_2(
+        max(1, ceil_div(numel_expert_ids, num_experts))
+    )
 
     # The tensor needs to be padded before calculating IDs,
     # to prevent out-of-bounds address access.
@@ -566,6 +590,7 @@ def _moe_align_block_size_triton_4stage(
         numel_expert_ids,
         block_size_sorted,
         block_size_expert,
+        SUPPORT_ATOMIC_MASK=SUPPORT_ATOMIC_MASK,
     )
     if num_experts == num_experts_next_power_of_2:
         moe_align_block_size_stage2_vec[grid](tokens_cnts, num_experts)
@@ -589,6 +614,7 @@ def _moe_align_block_size_triton_4stage(
         block_size,
         numel,
         tokens_per_thread,
+        SUPPORT_ATOMIC_MASK=SUPPORT_ATOMIC_MASK,
     )
 
 
@@ -599,6 +625,7 @@ def moe_align_block_size_triton(
     sorted_token_ids: torch.Tensor,
     expert_ids: torch.Tensor,
     num_tokens_post_pad: torch.Tensor,
+    SUPPORT_ATOMIC_MASK: bool = True,
 ) -> None:
     logger.debug("GEMS MOE ALIGN BLOCK SIZE")
     numel = topk_ids.numel()
@@ -606,7 +633,15 @@ def moe_align_block_size_triton(
     numel_expert_ids = expert_ids.numel()
     block_expert_tle = triton.next_power_of_2(num_experts)
 
-    if HAS_TLE and topk_ids.is_cuda and block_expert_tle <= 1024:
+    # Query the current compiler target at dispatch; older TLE versions fall back.
+    is_tle_supported = getattr(tle_api, "is_tle_supported", None)
+    if (
+        HAS_TLE
+        and topk_ids.is_cuda
+        and block_expert_tle <= 1024
+        and callable(is_tle_supported)
+        and is_tle_supported(TLE_COMMON_FEATURES)
+    ):
         block_tokens_taf, _ = _pick_tle_atomic_fused_launch_params(numel, num_experts)
         experts_per_shard = ceil_div(num_experts, TLE_CLUSTER_SIZE)
         num_tokens = topk_ids.shape[0] if topk_ids.ndim > 1 else numel
@@ -660,6 +695,7 @@ def moe_align_block_size_triton(
         if (
             num_tokens < TLE_BIG_TOKEN_THRESHOLD_TOKENS
             and _supports_tle_cluster_remote()
+            and is_tle_supported(TLE_CLUSTER_FEATURES)
         ):
             try:
                 moe_align_block_size_tle_cluster_fused[(1,)](
@@ -694,6 +730,7 @@ def moe_align_block_size_triton(
         sorted_token_ids,
         expert_ids,
         num_tokens_post_pad,
+        SUPPORT_ATOMIC_MASK=SUPPORT_ATOMIC_MASK,
     )
 
 
@@ -878,6 +915,7 @@ def moe_align_block_size(
     num_experts: int,
     expert_map: Optional[torch.Tensor] = None,
     pad_sorted_ids: bool = False,
+    SUPPORT_ATOMIC_MASK: bool = True,
 ) -> "tuple[torch.Tensor, torch.Tensor, torch.Tensor]":
     max_num_tokens_padded = topk_ids.numel() + num_experts * (block_size - 1)
     if pad_sorted_ids:
@@ -898,6 +936,7 @@ def moe_align_block_size(
         sorted_ids,
         expert_ids,
         num_tokens_post_pad,
+        SUPPORT_ATOMIC_MASK=SUPPORT_ATOMIC_MASK,
     )
 
     if expert_map is not None:

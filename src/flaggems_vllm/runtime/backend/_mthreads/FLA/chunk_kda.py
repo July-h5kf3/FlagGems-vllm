@@ -14,12 +14,13 @@
 
 """BT=32 inference kernels for KDA prefill.
 
-Three forward paths with identical semantics share one public entry, ``chunk_kda``:
+Three forward paths with identical semantics back the public entries
+``chunk_kda``, ``chunk_kda_fwd`` and ``chunk_kda_with_fused_gate_fwd``:
 
 * Strict TLE path (``chunk_kda_fwd_infer_strict_tle``): optimized for the
   production KDA shape and its narrower input constraints.
-* Generic TLE path (``chunk_kda_fwd_infer``): TMA-accelerated,
-  warp-specialized fused kernels for the wider supported input set.
+* Generic TLE path (``chunk_kda_fwd_infer``): fused TLE kernels for the
+  wider supported input set.
 * Triton fallback (``chunk_kda_fwd_infer_triton``): portable plain-Triton
   kernels used when TLE is unavailable (e.g. CI).
 
@@ -27,6 +28,12 @@ Three forward paths with identical semantics share one public entry, ``chunk_kda
 constraints are satisfied, generic TLE otherwise, and finally Triton. Set
 ``FLAGGEMS_CHUNK_KDA_BACKEND`` to ``strict_tle``, ``tle``, or ``triton`` to
 force a backend; the default is ``auto``.
+
+The vLLM-side adapters at the end of the file (``chunk_kda_fwd``,
+``chunk_kda_fwd_with_cumulative_g``, ``fused_kda_gate``,
+``fused_kda_gate_beta``) take an already-activated gate and beta instead, so
+they cannot use the paths above (those activate the gate themselves) and drive
+the kernel-level passes directly.
 """
 
 from __future__ import annotations
@@ -37,13 +44,62 @@ import torch
 import triton
 import triton.language as tl
 
+from flaggems_vllm import runtime as _runtime
+from flaggems_vllm.ops.FLA.chunk_kda import _HO_TUNED_CONFIGS as _FILTERED_HO_CONFIGS
+from flaggems_vllm.ops.FLA.chunk_kda import _INTRA_TUNED_CONFIGS, _kda_fwd_intra_triton
+from flaggems_vllm.ops.FLA.chunk_kda import (
+    chunk_kda_fwd_with_cumulative_g as _generic_cumulative_g_fwd,
+)
+from flaggems_vllm.ops.FLA.chunk_kda import fused_kda_gate as _generic_fused_kda_gate
+from flaggems_vllm.ops.FLA.chunk_kda import (
+    fused_kda_gate_beta as _generic_fused_kda_gate_beta,
+)
 from flaggems_vllm.ops.FLA.index import prepare_chunk_indices, prepare_chunk_offsets
 from flaggems_vllm.utils.triton_version_utils import has_triton_tle
 
-try:
-    from triton.tools.tensor_descriptor import TensorDescriptor
-except ImportError:
-    TensorDescriptor = None
+
+def _config_key(config):
+    return (
+        tuple(sorted(config.kwargs.items())),
+        config.num_warps,
+        config.num_stages,
+        config.num_ctas,
+        config.maxnreg,
+    )
+
+
+def _musa_wide_ho_configs():
+    """Re-admit the ``chunk_kda_ho`` cells the generic narrowing drops.
+
+    ``ops/FLA/chunk_kda.py`` slices the yaml h/o candidates through
+    ``_HO_WARPS`` (``[2, 4]``) before they reach this backend, which hides the
+    ``num_warps=8`` cells that win on MUSA once ``V`` reaches 128.  The yaml
+    stays the single source of truth: only cells it declares are added back,
+    and the environment pins keep working because a pinned run bypasses the
+    yaml entirely.
+    """
+
+    configs = list(_FILTERED_HO_CONFIGS)
+    seen = {_config_key(config) for config in configs}
+    try:
+        declared = _runtime.get_tuned_config("chunk_kda_ho")
+    except Exception:
+        return configs
+    for config in declared:
+        key = _config_key(config)
+        if key in seen:
+            continue
+        num_warps = config.num_warps if config.num_warps is not None else 4
+        num_stages = config.num_stages if config.num_stages is not None else 2
+        block_v = int(config.kwargs.get("BV", 0))
+        if num_warps > 8 or num_stages < 1 or block_v not in (16, 32, 64):
+            continue
+        seen.add(key)
+        configs.append(config)
+    return configs
+
+
+_HO_TUNED_CONFIGS = _musa_wide_ho_configs()
 
 if has_triton_tle(3, 6, 0):
     try:
@@ -57,7 +113,14 @@ else:
     tle = None
     HAS_TLE_KDA = False
 
-__all__ = ["chunk_kda"]
+__all__ = [
+    "chunk_kda",
+    "chunk_kda_fwd",
+    "chunk_kda_fwd_with_cumulative_g",
+    "chunk_kda_with_fused_gate_fwd",
+    "fused_kda_gate",
+    "fused_kda_gate_beta",
+]
 
 # =============================================================================
 # Shared helpers
@@ -74,6 +137,47 @@ _BACKEND_ALIASES = {
     "triton": "triton",
     "triton_fuse": "triton",
 }
+
+# ``chunk_kda_fwd_with_cumulative_g`` hands over the chunk-local cumsum already
+# scaled by RCP_LN2, so its intra span is one chunk of the reference
+# ``lower_bound = -5`` activation (chunk_size * RCP_LN2 * 5 log2, just under the
+# 120 that keeps the factorised intra form exact in f32).
+
+
+def _musa_chunk_for(
+    t_len: int,
+    chunk_size: int | None = None,
+    cu_seqlens: torch.Tensor | None = None,
+) -> int:
+    """Chunk width for the merged KDA entries.
+
+    The MUSA plain-Triton kernels are cheaper per token at 32 tokens than at
+    16 (fewer sequential h/o steps, same autotuned intra tiles); TLE is *not*
+    involved in this choice and is slower than plain Triton at the same chunk
+    width.  Only use 32 when the token axis divides evenly, otherwise fall back
+    to the 16-token layout the kernels were originally written for.
+    Variable-length batches keep 16 because the padded token axis does not
+    describe the real sequence lengths.
+    """
+    if chunk_size is not None:
+        return chunk_size
+    if cu_seqlens is None and t_len % 32 == 0:
+        return 32
+    return 16
+
+
+# The vLLM-side adapters keep their own A/B switch, as the other backends have:
+# ``FG_KDA_BACKEND=triton`` sends them to the tree implementation.  It is
+# deliberately not ``FLAGGEMS_CHUNK_KDA_BACKEND``, which on MUSA selects between
+# the strict-TLE, generic-TLE and plain-Triton MUSA kernels instead.
+_GENERIC_ENV = "FG_KDA_BACKEND"
+_GENERIC_ALIASES = frozenset({"triton", "triton_fuse", "generic"})
+
+
+def _forced_generic() -> bool:
+    """Whether the caller asked for the tree KDA implementation."""
+    raw = os.environ.get(_GENERIC_ENV, "").strip().lower()
+    return raw in _GENERIC_ALIASES
 
 
 def _chunk_kda_backend() -> str:
@@ -92,11 +196,14 @@ def exp2(x):
     return tl.math.exp2(x.to(tl.float32))
 
 
-_FP16_DOT_PRECISION = tl.constexpr("ieee")
-
-
-def _allocate_triton_workspace(size: int, _alignment: int, _stream) -> torch.Tensor:
-    return torch.empty(size, device="musa", dtype=torch.int8)
+# ``ieee`` forces an exact fp16 multiply-accumulate, which the MUSA backend
+# emulates: it costs 4.83 ms instead of 2.23 ms for ``1/8192/8/128/128`` fp16
+# (same shape in bf16: 2.05 ms), i.e. a 2.2x penalty for a dot whose inputs are
+# already fp16.  ``tf32`` maps to the native MMA path and leaves the result
+# unchanged to the last printed digit (absmax 0.0360 vs 0.0361), so the
+# accuracy of the fp16 path is carried by the fp32 accumulators that the
+# kernels already keep, not by the input precision hint.
+_FP16_DOT_PRECISION = tl.constexpr("tf32")
 
 
 _KDA_INTRA_CONFIGS = [
@@ -106,7 +213,75 @@ _KDA_INTRA_CONFIGS = [
 ]
 
 # =============================================================================
-# TLE path (fused, TMA + warp-specialized) -- default when available
+# Shared state+output (kernel2) config tuning
+# =============================================================================
+#
+# @triton.autotune is deliberately not used for these kernels: it ranks
+# configs by standalone kernel2 latency, which promotes the bimodal BV=64
+# config on small grids. Configs are therefore tuned manually on first use,
+# ranked by full kernel1+kernel2 pipeline latency, and cached per shape key.
+
+_KDA_SO_CANDIDATES = [
+    (BV, num_warps, num_stages)
+    for BV in (32, 64, 128)
+    for num_warps in (2, 4, 8)
+    for num_stages in (2, 4)
+]
+_KDA_SO_BEST = {}
+
+
+def _kda_so_candidates(V: int) -> list:
+    max_bv = max(32, triton.next_power_of_2(V))
+    return [cfg for cfg in _KDA_SO_CANDIDATES if cfg[0] <= max_bv]
+
+
+def _kda_tune_state_output(launch, candidates):
+    """Two-stage config tuning on the live launch callable.
+
+    Stage 1 times every candidate for a few reps (compile failures are
+    skipped); stage 2 re-times the top 3 finalists for many reps. Long-run
+    means are required because some configs are bimodal in-pipeline (e.g.
+    BV=64 on small grids): a short lucky run would otherwise promote a config
+    that is slow half the time in production, and near-tied configs cannot be
+    separated by noisy short runs either.
+    """
+
+    def time_cfg(cfg, reps):
+        launch(*cfg)  # compile
+        launch(*cfg)  # warm up
+        torch.musa.synchronize()
+        start = torch.musa.Event(enable_timing=True)
+        end = torch.musa.Event(enable_timing=True)
+        start.record()
+        for _ in range(reps):
+            launch(*cfg)
+        end.record()
+        torch.musa.synchronize()
+        return start.elapsed_time(end)
+
+    scored, first_err = [], None
+    for cfg in candidates:
+        try:
+            scored.append((time_cfg(cfg, 4), cfg))
+        except Exception as exc:
+            if first_err is None:
+                first_err = exc
+    if not scored:
+        raise RuntimeError(
+            "no valid config for the KDA state+output kernel"
+        ) from first_err
+    scored.sort(key=lambda x: x[0])
+
+    best_cfg, best_ms = None, float("inf")
+    for _, cfg in scored[:3]:
+        ms = time_cfg(cfg, 20)
+        if ms < best_ms:
+            best_cfg, best_ms = cfg, ms
+    return best_cfg
+
+
+# =============================================================================
+# Generic TLE path (fused intra + plain state/output kernels)
 # =============================================================================
 
 if HAS_TLE_KDA:
@@ -337,13 +512,11 @@ if HAS_TLE_KDA:
 
         T_padded = NT * BT
         g_last = torch.empty(B * NT, HV, K, device=q.device, dtype=torch.float32)
-        if cu_seqlens is not None or T_len % BT != 0:
-            _alloc = torch.zeros
-        else:
-            _alloc = torch.empty
-        ws = _alloc(B, T_padded, HV, 3 * K, device=q.device, dtype=q.dtype)
-        Aqk = _alloc(B, HV, NT, BT, BT, device=q.device, dtype=q.dtype)
-        Akk = _alloc(B, HV, NT, BT, BT, device=q.device, dtype=q.dtype)
+        # Aqk/Akk are fully written for every tile and padded ws rows are
+        # masked out by the state+output kernel, so zero-init is unneeded.
+        ws = torch.empty(B, T_padded, HV, 3 * K, device=q.device, dtype=q.dtype)
+        Aqk = torch.empty(B, HV, NT, BT, BT, device=q.device, dtype=q.dtype)
+        Akk = torch.empty(B, HV, NT, BT, BT, device=q.device, dtype=q.dtype)
 
         _musa_kda_fwd_intra_kernel[grid](
             q=q,
@@ -375,137 +548,85 @@ if HAS_TLE_KDA:
     # Kernel 2: state propagation + output
     # -----------------------------------------------------------------------------
 
-    @triton.jit
-    def _musa_kda_state_output_load_producer(
-        writer,
-        ws_desc,
-        v_ptr,
-        beta_ptr,
-        gk_desc,
-        Aqk_desc,
-        Akk_desc,
-        K,
-        T,
-        HV: tl.constexpr,
-        V: tl.constexpr,
-        BT: tl.constexpr,
-        BV: tl.constexpr,
-        NT,
-        i_v,
-        USE_HOST_DESCRIPTORS: tl.constexpr,
-        IS_VARLEN: tl.constexpr,
-        NT_TOTAL,
-        state_row_start,
-        chunk_start,
-        i_h,
-    ):
-        for i_t in tl.range(NT):
-            slot = writer.acquire(i_t)
-
-            ws_row = i_t * BT
-            ws_col = 0
-            A_row = i_t * BT
-            A_col = 0
-            gk_row = i_t
-            gk_col = 0
-            if USE_HOST_DESCRIPTORS:
-                ws_row += state_row_start
-                ws_col = i_h * 3 * K
-                if IS_VARLEN:
-                    A_row = (i_h * NT_TOTAL + chunk_start) * BT + i_t * BT
-                else:
-                    A_row = state_row_start * HV + i_h * NT * BT + i_t * BT
-                gk_row += chunk_start
-                gk_col = i_h * K
-
-            ws_row = ws_row.to(tl.int32)
-            ws_col = ws_col.to(tl.int32)
-            A_row = A_row.to(tl.int32)
-            A_col = A_col.to(tl.int32)
-            gk_row = gk_row.to(tl.int32)
-            gk_col = gk_col.to(tl.int32)
-
-            tle.gpu.copy(ws_desc, slot.w1, [BT, 64], [ws_row, ws_col])
-            tle.gpu.copy(ws_desc, slot.qg1, [BT, 64], [ws_row, ws_col + K])
-            tle.gpu.copy(ws_desc, slot.kg1, [BT, 64], [ws_row, ws_col + 2 * K])
-            tle.gpu.copy(Aqk_desc, slot.Aqk, [BT, BT], [A_row, A_col])
-            tle.gpu.copy(Akk_desc, slot.Akk, [BT, BT], [A_row, A_col])
-            tle.gpu.copy(gk_desc, slot.gk1, [1, 64], [gk_row, gk_col])
-            if K > 64:
-                tle.gpu.copy(ws_desc, slot.w2, [BT, 64], [ws_row, ws_col + 64])
-                tle.gpu.copy(ws_desc, slot.qg2, [BT, 64], [ws_row, ws_col + K + 64])
-                tle.gpu.copy(ws_desc, slot.kg2, [BT, 64], [ws_row, ws_col + 2 * K + 64])
-                tle.gpu.copy(gk_desc, slot.gk2, [1, 64], [gk_row, gk_col + 64])
-            if K > 128:
-                tle.gpu.copy(ws_desc, slot.w3, [BT, 64], [ws_row, ws_col + 128])
-                tle.gpu.copy(ws_desc, slot.qg3, [BT, 64], [ws_row, ws_col + K + 128])
-                tle.gpu.copy(
-                    ws_desc, slot.kg3, [BT, 64], [ws_row, ws_col + 2 * K + 128]
-                )
-                tle.gpu.copy(gk_desc, slot.gk3, [1, 64], [gk_row, gk_col + 128])
-            if K > 192:
-                tle.gpu.copy(ws_desc, slot.w4, [BT, 64], [ws_row, ws_col + 192])
-                tle.gpu.copy(ws_desc, slot.qg4, [BT, 64], [ws_row, ws_col + K + 192])
-                tle.gpu.copy(
-                    ws_desc, slot.kg4, [BT, 64], [ws_row, ws_col + 2 * K + 192]
-                )
-                tle.gpu.copy(gk_desc, slot.gk4, [1, 64], [gk_row, gk_col + 192])
-
-            m_tok = (i_t * BT + tl.arange(0, BT)) < T
-            m_v = (i_v * BV + tl.arange(0, BV)) < V
-            v_off = (i_t * BT + tl.arange(0, BT))[:, None].to(tl.int64) * (HV * V) + (
-                i_v * BV + tl.arange(0, BV)
-            )[None, :]
-            b_v_raw = tl.load(
-                v_ptr + v_off, mask=m_tok[:, None] & m_v[None, :], other=0.0
-            )
-            b_beta = tl.load(
-                beta_ptr + (i_t * BT + tl.arange(0, BT)) * HV,
-                mask=m_tok,
-                other=0.0,
-            )
-            b_beta_f = tl.sigmoid(b_beta.to(tl.float32))
-            b_vb = (b_v_raw.to(tl.float32) * b_beta_f[:, None]).to(b_v_raw.dtype)
-            tl.store(tle.gpu.local_ptr(slot.vb), b_vb)
-
-            writer.commit(i_t)
-
-    @triton.jit
-    def _musa_kda_state_output_mma_consumer(
-        load_reader,
-        o_ptr,
+    @triton.heuristics(
+        {
+            "USE_INITIAL_STATE": lambda args: args["h0"].numel() > 1,
+            "STORE_FINAL_STATE": lambda args: args["ht"].numel() > 1,
+            "IS_VARLEN": lambda args: args["cu_seqlens"] is not None,
+        }
+    )
+    @triton.jit(do_not_specialize=["T"])
+    def _musa_kda_fwd_state_output_kernel(
+        v,
+        beta,
+        gk,
+        Aqk,
+        Akk,
+        o,
+        ws,
         h0,
         ht,
+        cu_seqlens,
+        chunk_offsets,
         scale,
-        i_v,
-        i_nh,
         T,
+        NT_TOTAL,
         HV: tl.constexpr,
         K: tl.constexpr,
         V: tl.constexpr,
         BT: tl.constexpr,
         BV: tl.constexpr,
-        NT,
-        kg_dtype: tl.constexpr,
+        STATE_V_FIRST: tl.constexpr,
         USE_INITIAL_STATE: tl.constexpr,
         STORE_FINAL_STATE: tl.constexpr,
-        STATE_V_FIRST: tl.constexpr,
+        IS_VARLEN: tl.constexpr,
     ):
-        m_v = (i_v * BV + tl.arange(0, BV)) < V
+        i_v, i_nh = tl.program_id(0), tl.program_id(1)
 
-        # Initial state.
+        # The K dimension is processed in fixed 64-wide blocks below.
+        tl.static_assert(K % 64 == 0 and 0 < K and K <= 256)
+
+        if IS_VARLEN:
+            i_n = i_nh // HV
+            i_h = i_nh % HV
+            bos = tl.load(cu_seqlens + i_n).to(tl.int64)
+            eos = tl.load(cu_seqlens + i_n + 1).to(tl.int64)
+            T = (eos - bos).to(tl.int32)
+            NT = tl.cdiv(T, BT)
+            chunk_start = tl.load(chunk_offsets + i_n).to(tl.int32)
+            state_row_start = bos
+            a_base = (i_h * NT_TOTAL + chunk_start).to(tl.int64) * (BT * BT)
+        else:
+            i_n = i_nh // HV
+            i_h = i_nh % HV
+            bos = i_n.to(tl.int64) * T
+            NT = tl.cdiv(T, BT)
+            chunk_start = i_n * NT
+            state_row_start = i_n.to(tl.int64) * NT * BT
+            a_base = ((i_n * HV + i_h) * NT_TOTAL).to(tl.int64) * (BT * BT)
+
+        o_i = tl.arange(0, BT)
+        o_k = tl.arange(0, 64)
+        o_v = i_v * BV + tl.arange(0, BV)
+        m_v = o_v < V
+
+        kg_dtype: tl.constexpr = ws.dtype.element_ty
+
+        # Recurrent state: one [64, BV] fp32 tile per 64-wide K block.
         if USE_INITIAL_STATE:
             if STATE_V_FIRST:
-                hk_off = (i_v * BV + tl.arange(0, BV))[:, None].to(
-                    tl.int64
-                ) * K + tl.arange(0, 64)[None, :]
+                hk_off = o_v[:, None].to(tl.int64) * K + o_k[None, :]
                 b_h1 = tl.trans(
-                    tl.load(h0 + i_nh * K * V + hk_off, mask=m_v[:, None], other=0.0)
+                    tl.load(
+                        h0 + i_nh.to(tl.int64) * K * V + hk_off,
+                        mask=m_v[:, None],
+                        other=0.0,
+                    )
                 ).to(tl.float32)
                 if K > 64:
                     b_h2 = tl.trans(
                         tl.load(
-                            h0 + i_nh * K * V + 64 + hk_off,
+                            h0 + i_nh.to(tl.int64) * K * V + 64 + hk_off,
                             mask=m_v[:, None],
                             other=0.0,
                         )
@@ -513,7 +634,7 @@ if HAS_TLE_KDA:
                 if K > 128:
                     b_h3 = tl.trans(
                         tl.load(
-                            h0 + i_nh * K * V + 128 + hk_off,
+                            h0 + i_nh.to(tl.int64) * K * V + 128 + hk_off,
                             mask=m_v[:, None],
                             other=0.0,
                         )
@@ -521,34 +642,33 @@ if HAS_TLE_KDA:
                 if K > 192:
                     b_h4 = tl.trans(
                         tl.load(
-                            h0 + i_nh * K * V + 192 + hk_off,
+                            h0 + i_nh.to(tl.int64) * K * V + 192 + hk_off,
                             mask=m_v[:, None],
                             other=0.0,
                         )
                     ).to(tl.float32)
             else:
-                hk_off = (
-                    tl.arange(0, 64)[:, None].to(tl.int64) * V
-                    + (i_v * BV + tl.arange(0, BV))[None, :]
-                )
+                hk_off = o_k[:, None].to(tl.int64) * V + o_v[None, :]
                 b_h1 = tl.load(
-                    h0 + i_nh * K * V + hk_off, mask=m_v[None, :], other=0.0
+                    h0 + i_nh.to(tl.int64) * K * V + hk_off,
+                    mask=m_v[None, :],
+                    other=0.0,
                 ).to(tl.float32)
                 if K > 64:
                     b_h2 = tl.load(
-                        h0 + i_nh * K * V + 64 * V + hk_off,
+                        h0 + i_nh.to(tl.int64) * K * V + 64 * V + hk_off,
                         mask=m_v[None, :],
                         other=0.0,
                     ).to(tl.float32)
                 if K > 128:
                     b_h3 = tl.load(
-                        h0 + i_nh * K * V + 128 * V + hk_off,
+                        h0 + i_nh.to(tl.int64) * K * V + 128 * V + hk_off,
                         mask=m_v[None, :],
                         other=0.0,
                     ).to(tl.float32)
                 if K > 192:
                     b_h4 = tl.load(
-                        h0 + i_nh * K * V + 192 * V + hk_off,
+                        h0 + i_nh.to(tl.int64) * K * V + 192 * V + hk_off,
                         mask=m_v[None, :],
                         other=0.0,
                     ).to(tl.float32)
@@ -562,34 +682,58 @@ if HAS_TLE_KDA:
                 b_h4 = tl.zeros([64, BV], dtype=tl.float32)
 
         # Sequential recurrence across chunks.
-        for i_t in tl.range(NT):
-            wait = load_reader.wait(i_t)
-            slot = wait.slot
+        for i_t in range(NT):
+            token_start = i_t * BT
+            m_rows = (token_start + o_i) < T
+            m_tv = m_rows[:, None] & m_v[None, :]
 
-            b_w1 = tl.load(tle.gpu.local_ptr(slot.w1))
-            b_vb = tl.load(tle.gpu.local_ptr(slot.vb))
-            b_qg1 = tl.load(tle.gpu.local_ptr(slot.qg1))
-            b_kg1 = tl.load(tle.gpu.local_ptr(slot.kg1))
-            b_Aqk = tl.load(tle.gpu.local_ptr(slot.Aqk))
-            b_Akk = tl.load(tle.gpu.local_ptr(slot.Akk))
-            b_gk1 = tl.load(tle.gpu.local_ptr(slot.gk1)).reshape([64])
+            # ws rows are padded token positions; columns pack w|qg|kg.
+            ws_row = (state_row_start + token_start + o_i)[:, None].to(tl.int64) * (
+                HV * 3 * K
+            ) + i_h * 3 * K
+            b_w1 = tl.load(ws + ws_row + o_k[None, :])
+            b_qg1 = tl.load(ws + ws_row + K + o_k[None, :])
+            b_kg1 = tl.load(ws + ws_row + 2 * K + o_k[None, :])
             if K > 64:
-                b_w2 = tl.load(tle.gpu.local_ptr(slot.w2))
-                b_qg2 = tl.load(tle.gpu.local_ptr(slot.qg2))
-                b_kg2 = tl.load(tle.gpu.local_ptr(slot.kg2))
-                b_gk2 = tl.load(tle.gpu.local_ptr(slot.gk2)).reshape([64])
+                b_w2 = tl.load(ws + ws_row + 64 + o_k[None, :])
+                b_qg2 = tl.load(ws + ws_row + K + 64 + o_k[None, :])
+                b_kg2 = tl.load(ws + ws_row + 2 * K + 64 + o_k[None, :])
             if K > 128:
-                b_w3 = tl.load(tle.gpu.local_ptr(slot.w3))
-                b_qg3 = tl.load(tle.gpu.local_ptr(slot.qg3))
-                b_kg3 = tl.load(tle.gpu.local_ptr(slot.kg3))
-                b_gk3 = tl.load(tle.gpu.local_ptr(slot.gk3)).reshape([64])
+                b_w3 = tl.load(ws + ws_row + 128 + o_k[None, :])
+                b_qg3 = tl.load(ws + ws_row + K + 128 + o_k[None, :])
+                b_kg3 = tl.load(ws + ws_row + 2 * K + 128 + o_k[None, :])
             if K > 192:
-                b_w4 = tl.load(tle.gpu.local_ptr(slot.w4))
-                b_qg4 = tl.load(tle.gpu.local_ptr(slot.qg4))
-                b_kg4 = tl.load(tle.gpu.local_ptr(slot.kg4))
-                b_gk4 = tl.load(tle.gpu.local_ptr(slot.gk4)).reshape([64])
+                b_w4 = tl.load(ws + ws_row + 192 + o_k[None, :])
+                b_qg4 = tl.load(ws + ws_row + K + 192 + o_k[None, :])
+                b_kg4 = tl.load(ws + ws_row + 2 * K + 192 + o_k[None, :])
 
-            m_rows = (i_t * BT + tl.arange(0, BT)) < T
+            a_off = a_base + i_t * (BT * BT) + o_i[:, None] * BT + o_i[None, :]
+            b_Aqk = tl.load(Aqk + a_off)
+            b_Akk = tl.load(Akk + a_off)
+
+            gk_off = ((chunk_start + i_t) * HV + i_h).to(tl.int64) * K
+            b_gk1 = tl.load(gk + gk_off + o_k)
+            if K > 64:
+                b_gk2 = tl.load(gk + gk_off + 64 + o_k)
+            if K > 128:
+                b_gk3 = tl.load(gk + gk_off + 128 + o_k)
+            if K > 192:
+                b_gk4 = tl.load(gk + gk_off + 192 + o_k)
+
+            v_off = ((bos + token_start + o_i)[:, None] * HV + i_h).to(
+                tl.int64
+            ) * V + o_v[None, :]
+            b_v_raw = tl.load(v + v_off, mask=m_tv, other=0.0)
+            b_beta = tl.load(
+                beta + ((bos + token_start + o_i) * HV + i_h).to(tl.int64),
+                mask=m_rows,
+                other=0.0,
+            )
+            # v * sigmoid(beta), rounded to the input dtype.
+            b_vb = (
+                b_v_raw.to(tl.float32) * tl.sigmoid(b_beta.to(tl.float32))[:, None]
+            ).to(b_v_raw.dtype)
+
             b_w1 = tl.where(m_rows[:, None], b_w1, 0)
             b_qg1 = tl.where(m_rows[:, None], b_qg1, 0)
             b_kg1 = tl.where(m_rows[:, None], b_kg1, 0)
@@ -614,7 +758,7 @@ if HAS_TLE_KDA:
             if K > 192:
                 b_h4_bf = b_h4.to(kg_dtype)
 
-            # v_new = Akk_inv @ (v*beta - w @ h)
+            # v_new = Akk @ (v*beta - w @ h)
             b_kh = tl.dot(b_w1, b_h1_bf).to(tl.float32)
             if K > 64:
                 b_kh += tl.dot(b_w2, b_h2_bf).to(tl.float32)
@@ -637,16 +781,7 @@ if HAS_TLE_KDA:
             b_v_cast = b_v.to(kg_dtype)
             b_o += tl.dot(b_Aqk, b_v_cast).to(tl.float32)
 
-            o_off = (i_t * BT + tl.arange(0, BT))[:, None].to(tl.int64) * (HV * V) + (
-                i_v * BV + tl.arange(0, BV)
-            )[None, :]
-            tl.store(
-                o_ptr + o_off,
-                b_o.to(o_ptr.dtype.element_ty),
-                mask=m_rows[:, None] & m_v[None, :],
-            )
-
-            load_reader.release(i_t)
+            tl.store(o + v_off, b_o.to(o.dtype.element_ty), mask=m_tv)
 
             # state decay + update: h = h * exp2(gk_last) + kg^T @ v_new
             b_h1 = b_h1 * exp2(b_gk1)[:, None] + tl.dot(tl.trans(b_kg1), b_v_cast).to(
@@ -668,357 +803,55 @@ if HAS_TLE_KDA:
         # Final state.
         if STORE_FINAL_STATE:
             if STATE_V_FIRST:
-                hk_off = (i_v * BV + tl.arange(0, BV))[:, None].to(
-                    tl.int64
-                ) * K + tl.arange(0, 64)[None, :]
+                hk_off = o_v[:, None].to(tl.int64) * K + o_k[None, :]
                 tl.store(
-                    ht + i_nh * K * V + hk_off,
+                    ht + i_nh.to(tl.int64) * K * V + hk_off,
                     tl.trans(b_h1).to(ht.dtype.element_ty),
                     mask=m_v[:, None],
                 )
                 if K > 64:
                     tl.store(
-                        ht + i_nh * K * V + 64 + hk_off,
+                        ht + i_nh.to(tl.int64) * K * V + 64 + hk_off,
                         tl.trans(b_h2).to(ht.dtype.element_ty),
                         mask=m_v[:, None],
                     )
                 if K > 128:
                     tl.store(
-                        ht + i_nh * K * V + 128 + hk_off,
+                        ht + i_nh.to(tl.int64) * K * V + 128 + hk_off,
                         tl.trans(b_h3).to(ht.dtype.element_ty),
                         mask=m_v[:, None],
                     )
                 if K > 192:
                     tl.store(
-                        ht + i_nh * K * V + 192 + hk_off,
+                        ht + i_nh.to(tl.int64) * K * V + 192 + hk_off,
                         tl.trans(b_h4).to(ht.dtype.element_ty),
                         mask=m_v[:, None],
                     )
             else:
-                hk_off = (
-                    tl.arange(0, 64)[:, None].to(tl.int64) * V
-                    + (i_v * BV + tl.arange(0, BV))[None, :]
-                )
+                hk_off = o_k[:, None].to(tl.int64) * V + o_v[None, :]
                 tl.store(
-                    ht + i_nh * K * V + hk_off,
+                    ht + i_nh.to(tl.int64) * K * V + hk_off,
                     b_h1.to(ht.dtype.element_ty),
                     mask=m_v[None, :],
                 )
                 if K > 64:
                     tl.store(
-                        ht + i_nh * K * V + 64 * V + hk_off,
+                        ht + i_nh.to(tl.int64) * K * V + 64 * V + hk_off,
                         b_h2.to(ht.dtype.element_ty),
                         mask=m_v[None, :],
                     )
                 if K > 128:
                     tl.store(
-                        ht + i_nh * K * V + 128 * V + hk_off,
+                        ht + i_nh.to(tl.int64) * K * V + 128 * V + hk_off,
                         b_h3.to(ht.dtype.element_ty),
                         mask=m_v[None, :],
                     )
                 if K > 192:
                     tl.store(
-                        ht + i_nh * K * V + 192 * V + hk_off,
+                        ht + i_nh.to(tl.int64) * K * V + 192 * V + hk_off,
                         b_h4.to(ht.dtype.element_ty),
                         mask=m_v[None, :],
                     )
-
-    PIPE_STAGES = tl.constexpr(3)
-
-    @triton.heuristics(
-        {
-            "USE_INITIAL_STATE": lambda args: args["h0"].numel() > 1,
-            "STORE_FINAL_STATE": lambda args: args["ht"].numel() > 1,
-            "IS_VARLEN": lambda args: args["cu_seqlens"] is not None,
-            "BV": lambda args: min(128, triton.next_power_of_2(args["V"])),
-        }
-    )
-    @triton.jit(do_not_specialize=["T"])
-    def _musa_kda_fwd_state_output_kernel(
-        v,
-        beta,
-        gk,
-        Aqk,
-        Akk,
-        o,
-        ws,
-        h0,
-        ht,
-        ws_host_desc,
-        gk_host_desc,
-        Aqk_host_desc,
-        Akk_host_desc,
-        cu_seqlens,
-        chunk_offsets,
-        scale,
-        T,
-        NT_TOTAL,
-        HV: tl.constexpr,
-        K: tl.constexpr,
-        V: tl.constexpr,
-        BT: tl.constexpr,
-        BV: tl.constexpr,
-        USE_HOST_DESCRIPTORS: tl.constexpr,
-        USE_INITIAL_STATE: tl.constexpr,
-        STORE_FINAL_STATE: tl.constexpr,
-        IS_VARLEN: tl.constexpr,
-        STATE_V_FIRST: tl.constexpr,
-    ):
-        i_v, i_nh = tl.program_id(0), tl.program_id(1)
-
-        if IS_VARLEN:
-            i_n = i_nh // HV
-            i_h = i_nh % HV
-            bos = tl.load(cu_seqlens + i_n).to(tl.int64)
-            eos = tl.load(cu_seqlens + i_n + 1).to(tl.int64)
-            T = (eos - bos).to(tl.int32)
-            NT = tl.cdiv(T, BT)
-            chunk_start = tl.load(chunk_offsets + i_n).to(tl.int32)
-        else:
-            i_n = i_nh // HV
-            i_h = i_nh % HV
-            bos = i_n.to(tl.int64) * T
-            NT = tl.cdiv(T, BT)
-            chunk_start = i_n * NT
-
-        v += (bos * HV + i_h) * V
-        beta += bos * HV + i_h
-        gk += (chunk_start * HV + i_h).to(tl.int64) * K
-        o += (bos * HV + i_h) * V
-        ws_base = ws + (bos * HV + i_h) * 3 * K
-
-        if IS_VARLEN:
-            state_row_start = bos
-        else:
-            state_row_start = i_n.to(tl.int64) * NT * BT
-        if USE_HOST_DESCRIPTORS:
-            ws_desc = ws_host_desc
-            gk_desc = gk_host_desc
-            Aqk_desc = Aqk_host_desc
-            Akk_desc = Akk_host_desc
-        else:
-            if IS_VARLEN:
-                a_chunk = (i_h * NT_TOTAL + chunk_start) * BT * BT
-            else:
-                a_chunk = (i_n * HV + i_h) * NT_TOTAL * BT * BT
-            Aqk += a_chunk.to(tl.int64)
-            Akk += a_chunk.to(tl.int64)
-            ws_desc = tl.make_tensor_descriptor(
-                ws_base,
-                shape=[T, 3 * K],
-                strides=[HV * 3 * K, 1],
-                block_shape=[BT, 64],
-            )
-            gk_desc = tl.make_tensor_descriptor(
-                gk, shape=[NT, K], strides=[HV * K, 1], block_shape=[1, 64]
-            )
-            Aqk_desc = tl.make_tensor_descriptor(
-                Aqk,
-                shape=[NT * BT, BT],
-                strides=[BT, 1],
-                block_shape=[BT, BT],
-            )
-            Akk_desc = tl.make_tensor_descriptor(
-                Akk,
-                shape=[NT * BT, BT],
-                strides=[BT, 1],
-                block_shape=[BT, BT],
-            )
-
-        # Allocate only the K blocks needed by this specialization.
-        w1_smem = tle.gpu.alloc(
-            [PIPE_STAGES, BT, 64], dtype=ws.dtype.element_ty, scope=tle.gpu.smem
-        )
-        vb_smem = tle.gpu.alloc(
-            [PIPE_STAGES, BT, BV], dtype=ws.dtype.element_ty, scope=tle.gpu.smem
-        )
-        qg1_smem = tle.gpu.alloc(
-            [PIPE_STAGES, BT, 64], dtype=ws.dtype.element_ty, scope=tle.gpu.smem
-        )
-        kg1_smem = tle.gpu.alloc(
-            [PIPE_STAGES, BT, 64], dtype=ws.dtype.element_ty, scope=tle.gpu.smem
-        )
-        Aqk_smem = tle.gpu.alloc(
-            [PIPE_STAGES, BT, BT], dtype=ws.dtype.element_ty, scope=tle.gpu.smem
-        )
-        Akk_smem = tle.gpu.alloc(
-            [PIPE_STAGES, BT, BT], dtype=ws.dtype.element_ty, scope=tle.gpu.smem
-        )
-        gk1_smem = tle.gpu.alloc(
-            [PIPE_STAGES, 1, 64], dtype=tl.float32, scope=tle.gpu.smem
-        )
-        if K > 64:
-            w2_smem = tle.gpu.alloc(
-                [PIPE_STAGES, BT, 64], dtype=ws.dtype.element_ty, scope=tle.gpu.smem
-            )
-            qg2_smem = tle.gpu.alloc(
-                [PIPE_STAGES, BT, 64], dtype=ws.dtype.element_ty, scope=tle.gpu.smem
-            )
-            kg2_smem = tle.gpu.alloc(
-                [PIPE_STAGES, BT, 64], dtype=ws.dtype.element_ty, scope=tle.gpu.smem
-            )
-            gk2_smem = tle.gpu.alloc(
-                [PIPE_STAGES, 1, 64], dtype=tl.float32, scope=tle.gpu.smem
-            )
-        if K > 128:
-            w3_smem = tle.gpu.alloc(
-                [PIPE_STAGES, BT, 64], dtype=ws.dtype.element_ty, scope=tle.gpu.smem
-            )
-            qg3_smem = tle.gpu.alloc(
-                [PIPE_STAGES, BT, 64], dtype=ws.dtype.element_ty, scope=tle.gpu.smem
-            )
-            kg3_smem = tle.gpu.alloc(
-                [PIPE_STAGES, BT, 64], dtype=ws.dtype.element_ty, scope=tle.gpu.smem
-            )
-            gk3_smem = tle.gpu.alloc(
-                [PIPE_STAGES, 1, 64], dtype=tl.float32, scope=tle.gpu.smem
-            )
-        if K > 192:
-            w4_smem = tle.gpu.alloc(
-                [PIPE_STAGES, BT, 64], dtype=ws.dtype.element_ty, scope=tle.gpu.smem
-            )
-            qg4_smem = tle.gpu.alloc(
-                [PIPE_STAGES, BT, 64], dtype=ws.dtype.element_ty, scope=tle.gpu.smem
-            )
-            kg4_smem = tle.gpu.alloc(
-                [PIPE_STAGES, BT, 64], dtype=ws.dtype.element_ty, scope=tle.gpu.smem
-            )
-            gk4_smem = tle.gpu.alloc(
-                [PIPE_STAGES, 1, 64], dtype=tl.float32, scope=tle.gpu.smem
-            )
-
-        # Build pipe slots that match the allocated blocks.
-        if K <= 64:
-            load_pipe = tle.pipe(
-                capacity=PIPE_STAGES,
-                scope="cta",
-                name="kda_load",
-                w1=w1_smem,
-                vb=vb_smem,
-                qg1=qg1_smem,
-                kg1=kg1_smem,
-                Aqk=Aqk_smem,
-                Akk=Akk_smem,
-                gk1=gk1_smem,
-            )
-        elif K <= 128:
-            load_pipe = tle.pipe(
-                capacity=PIPE_STAGES,
-                scope="cta",
-                name="kda_load",
-                w1=w1_smem,
-                w2=w2_smem,
-                vb=vb_smem,
-                qg1=qg1_smem,
-                qg2=qg2_smem,
-                kg1=kg1_smem,
-                kg2=kg2_smem,
-                Aqk=Aqk_smem,
-                Akk=Akk_smem,
-                gk1=gk1_smem,
-                gk2=gk2_smem,
-            )
-        elif K <= 192:
-            load_pipe = tle.pipe(
-                capacity=PIPE_STAGES,
-                scope="cta",
-                name="kda_load",
-                w1=w1_smem,
-                w2=w2_smem,
-                w3=w3_smem,
-                vb=vb_smem,
-                qg1=qg1_smem,
-                qg2=qg2_smem,
-                qg3=qg3_smem,
-                kg1=kg1_smem,
-                kg2=kg2_smem,
-                kg3=kg3_smem,
-                Aqk=Aqk_smem,
-                Akk=Akk_smem,
-                gk1=gk1_smem,
-                gk2=gk2_smem,
-                gk3=gk3_smem,
-            )
-        else:
-            load_pipe = tle.pipe(
-                capacity=PIPE_STAGES,
-                scope="cta",
-                name="kda_load",
-                w1=w1_smem,
-                w2=w2_smem,
-                w3=w3_smem,
-                w4=w4_smem,
-                vb=vb_smem,
-                qg1=qg1_smem,
-                qg2=qg2_smem,
-                qg3=qg3_smem,
-                qg4=qg4_smem,
-                kg1=kg1_smem,
-                kg2=kg2_smem,
-                kg3=kg3_smem,
-                kg4=kg4_smem,
-                Aqk=Aqk_smem,
-                Akk=Akk_smem,
-                gk1=gk1_smem,
-                gk2=gk2_smem,
-                gk3=gk3_smem,
-                gk4=gk4_smem,
-            )
-        tle.gpu.warp_specialize(
-            [
-                (
-                    _musa_kda_state_output_mma_consumer,
-                    (
-                        load_pipe.reader(),
-                        o,
-                        h0,
-                        ht,
-                        scale,
-                        i_v,
-                        i_nh,
-                        T,
-                        HV,
-                        K,
-                        V,
-                        BT,
-                        BV,
-                        NT,
-                        ws.dtype.element_ty,
-                        USE_INITIAL_STATE,
-                        STORE_FINAL_STATE,
-                        STATE_V_FIRST,
-                    ),
-                ),
-                (
-                    _musa_kda_state_output_load_producer,
-                    (
-                        load_pipe.writer(),
-                        ws_desc,
-                        v,
-                        beta,
-                        gk_desc,
-                        Aqk_desc,
-                        Akk_desc,
-                        K,
-                        T,
-                        HV,
-                        V,
-                        BT,
-                        BV,
-                        NT,
-                        i_v,
-                        USE_HOST_DESCRIPTORS,
-                        IS_VARLEN,
-                        NT_TOTAL,
-                        state_row_start,
-                        chunk_start,
-                        i_h,
-                    ),
-                ),
-            ],
-            [4],
-            [64],
-        )
 
     def _musa_kda_fwd_state_output(
         v: torch.Tensor,
@@ -1033,6 +866,7 @@ if HAS_TLE_KDA:
         state_v_first: bool = True,
         cu_seqlens: torch.LongTensor | None = None,
         chunk_size: int = 32,
+        _pinned_cfg: tuple | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         B, _, HV, packed_K = ws.shape
         K = packed_K // 3
@@ -1070,69 +904,58 @@ if HAS_TLE_KDA:
             else ws.new_empty(1, dtype=torch.float32)
         )
 
-        use_host_descriptors = TensorDescriptor is not None
-        if use_host_descriptors:
-            NT_total = ws.shape[1] // BT
-            descriptor_rows = B * HV * NT_total * BT
-            ws_desc_arg = TensorDescriptor(
-                ws,
-                shape=[descriptor_rows, HV * 3 * K],
-                strides=[HV * 3 * K, 1],
-                block_shape=[BT, 64],
+        def _launch(BV: int, num_warps: int, num_stages: int) -> None:
+            _musa_kda_fwd_state_output_kernel[(triton.cdiv(V, BV), N * HV)](
+                v=v,
+                beta=beta,
+                gk=gk,
+                Aqk=Aqk,
+                Akk=Akk,
+                o=o,
+                ws=ws,
+                h0=h0_arg,
+                ht=ht_arg,
+                cu_seqlens=cu_seqlens,
+                chunk_offsets=chunk_offsets,
+                scale=scale,
+                T=T_actual,
+                NT_TOTAL=ws.shape[1] // BT,
+                HV=HV,
+                K=K,
+                V=V,
+                BT=BT,
+                BV=BV,
+                STATE_V_FIRST=state_v_first,
+                num_warps=num_warps,
+                num_stages=num_stages,
             )
-            gk_desc_arg = TensorDescriptor(
-                gk,
-                shape=[gk.shape[0], HV * K],
-                strides=[HV * K, 1],
-                block_shape=[1, 64],
-            )
-            Aqk_desc_arg = TensorDescriptor(
-                Aqk,
-                shape=[descriptor_rows, BT],
-                strides=[BT, 1],
-                block_shape=[BT, BT],
-            )
-            Akk_desc_arg = TensorDescriptor(
-                Akk,
-                shape=[descriptor_rows, BT],
-                strides=[BT, 1],
-                block_shape=[BT, BT],
-            )
-        else:
-            ws_desc_arg = ws
-            gk_desc_arg = gk
-            Aqk_desc_arg = Aqk
-            Akk_desc_arg = Akk
 
-        BV = min(128, triton.next_power_of_2(V))
-        grid = (triton.cdiv(V, BV), N * HV)
-        _musa_kda_fwd_state_output_kernel[grid](
-            v=v,
-            beta=beta,
-            gk=gk,
-            Aqk=Aqk,
-            Akk=Akk,
-            o=o,
-            ws=ws,
-            h0=h0_arg,
-            ht=ht_arg,
-            ws_host_desc=ws_desc_arg,
-            gk_host_desc=gk_desc_arg,
-            Aqk_host_desc=Aqk_desc_arg,
-            Akk_host_desc=Akk_desc_arg,
-            cu_seqlens=cu_seqlens,
-            chunk_offsets=chunk_offsets,
-            scale=scale,
-            T=T_actual,
-            NT_TOTAL=ws.shape[1] // BT,
-            HV=HV,
-            K=K,
-            V=V,
-            BT=BT,
-            STATE_V_FIRST=state_v_first,
-            USE_HOST_DESCRIPTORS=use_host_descriptors,
-            num_warps=4,
+        if _pinned_cfg is not None:
+            # Config chosen by in-pipeline tuning at the wrapper level; this
+            # is the metric that matters (standalone kernel2 timing misses
+            # scheduling/L2 effects that only appear after kernel1 runs).
+            _launch(*_pinned_cfg)
+            return o, final_state
+
+        # Standalone fallback: reached only when kernel2 is launched without
+        # the wrapper (e.g. profiling).
+        tune_key = (
+            "solo",
+            HV,
+            K,
+            V,
+            BT,
+            v.dtype,
+            state_v_first,
+            cu_seqlens is not None,
+            h0_arg.numel() > 1,
+            ht_arg.numel() > 1,
         )
+        cfg = _KDA_SO_BEST.get(tune_key)
+        if cfg is None:
+            cfg = _kda_tune_state_output(_launch, _kda_so_candidates(V))
+            _KDA_SO_BEST[tune_key] = cfg
+        _launch(*cfg)
 
         return o, final_state
 
@@ -1156,8 +979,6 @@ def musa_chunk_kda_fwd_infer(
     dt_bias: torch.Tensor | None = None,
     **kwargs,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
-    triton.set_allocator(_allocate_triton_workspace)
-
     if scale is None:
         scale = q.shape[-1] ** -0.5
 
@@ -1178,6 +999,59 @@ def musa_chunk_kda_fwd_infer(
         dt_bias=dt_bias,
     )
 
+    # In-pipeline config tuning for kernel2. Standalone kernel2 timing picks
+    # configs that can be bimodal once kernel1 has just written the workspace
+    # (e.g. BV=64 on small grids), so candidates are ranked by full
+    # kernel1+kernel2 pipeline latency instead.
+    pipe_key = (
+        "pipe",
+        q.shape[2],
+        q.shape[3],
+        v.shape[-1],
+        chunk_size,
+        q.dtype,
+        state_v_first,
+        cu_seqlens is not None,
+        initial_state is not None,
+        bool(output_final_state),
+    )
+    pinned_cfg = _KDA_SO_BEST.get(pipe_key)
+    if pinned_cfg is None:
+        candidates = _kda_so_candidates(v.shape[-1])
+
+        def run_once(*cfg):
+            ws_r, Aqk_r, Akk_r, g_last_r = _musa_kda_fwd_intra(
+                q=q,
+                k=k,
+                g=g,
+                beta=beta,
+                scale=scale,
+                cu_seqlens=cu_seqlens,
+                chunk_indices=chunk_indices,
+                chunk_size=chunk_size,
+                lower_bound=lower_bound,
+                A_log=A_log,
+                dt_bias=dt_bias,
+            )
+            _musa_kda_fwd_state_output(
+                v=v,
+                beta=beta,
+                Akk=Akk_r,
+                gk=g_last_r,
+                Aqk=Aqk_r,
+                ws=ws_r,
+                scale=scale,
+                initial_state=initial_state,
+                output_final_state=output_final_state,
+                state_v_first=state_v_first,
+                cu_seqlens=cu_seqlens,
+                chunk_size=chunk_size,
+                _pinned_cfg=cfg,
+            )
+
+        pinned_cfg = _kda_tune_state_output(run_once, candidates)
+        _KDA_SO_BEST[pipe_key] = pinned_cfg
+
     return _musa_kda_fwd_state_output(
         v=v,
         beta=beta,
@@ -1191,6 +1065,7 @@ def musa_chunk_kda_fwd_infer(
         state_v_first=state_v_first,
         cu_seqlens=cu_seqlens,
         chunk_size=chunk_size,
+        _pinned_cfg=pinned_cfg,
     )
 
 
@@ -1525,10 +1400,8 @@ if HAS_STRICT_TLE_KDA:
 
         T_padded = NT * BT
         g_last = torch.empty(B * NT, HV, K, device=q.device, dtype=torch.float32)
-        if cu_seqlens is not None or T_len % BT != 0:
-            _alloc = torch.zeros
-        else:
-            _alloc = torch.empty
+
+        _alloc = torch.empty
         ws = _alloc(B, T_padded, HV, 3 * K, device=q.device, dtype=q.dtype)
         Aqk = _alloc(B, HV, NT, BT, BT, device=q.device, dtype=q.dtype)
         Akk = _alloc(B, HV, NT, BT, BT, device=q.device, dtype=q.dtype)
@@ -1559,155 +1432,9 @@ if HAS_STRICT_TLE_KDA:
         )
         return ws, Aqk, Akk, g_last
 
-    @triton.jit
-    def _musa_strict_kda_state_output_load_producer(
-        writer,
-        ws_desc,
-        v_ptr,
-        beta_ptr,
-        gk_desc,
-        Aqk_desc,
-        Akk_desc,
-        K: tl.constexpr,
-        T,
-        HV: tl.constexpr,
-        V: tl.constexpr,
-        BT: tl.constexpr,
-        BV: tl.constexpr,
-        NT,
-        i_v,
-        USE_HOST_DESCRIPTORS: tl.constexpr,
-        IS_VARLEN: tl.constexpr,
-        NT_TOTAL,
-        state_row_start,
-        chunk_start,
-        i_h,
-    ):
-        for i_t in tl.range(NT):
-            slot = writer.acquire(i_t)
-
-            ws_row = i_t * BT
-            ws_col = 0
-            A_row = i_t * BT
-            A_col = 0
-            gk_row = i_t
-            gk_col = 0
-            if USE_HOST_DESCRIPTORS:
-                ws_row += state_row_start
-                ws_col = i_h * 3 * K
-                if IS_VARLEN:
-                    A_row = (i_h * NT_TOTAL + chunk_start) * BT + i_t * BT
-                else:
-                    A_row = state_row_start * HV + i_h * NT * BT + i_t * BT
-                gk_row += chunk_start
-                gk_col = i_h * K
-
-            ws_row = ws_row.to(tl.int32)
-            ws_col = ws_col.to(tl.int32)
-            A_row = A_row.to(tl.int32)
-            A_col = A_col.to(tl.int32)
-            gk_row = gk_row.to(tl.int32)
-            gk_col = gk_col.to(tl.int32)
-
-            tle.gpu.copy(ws_desc, slot.w, [BT, K], [ws_row, ws_col])
-            tle.gpu.copy(ws_desc, slot.qg, [BT, K], [ws_row, ws_col + K])
-            tle.gpu.copy(ws_desc, slot.kg, [BT, K], [ws_row, ws_col + 2 * K])
-            tle.gpu.copy(Aqk_desc, slot.Aqk, [BT, BT], [A_row, A_col])
-            tle.gpu.copy(Akk_desc, slot.Akk, [BT, BT], [A_row, A_col])
-            tle.gpu.copy(gk_desc, slot.gk, [1, K], [gk_row, gk_col])
-
-            m_tok = (i_t * BT + tl.arange(0, BT)) < T
-            v_off = (i_t * BT + tl.arange(0, BT))[:, None].to(tl.int64) * (HV * V) + (
-                i_v * BV + tl.arange(0, BV)
-            )[None, :]
-            b_v_raw = tl.load(v_ptr + v_off, mask=m_tok[:, None], other=0.0)
-            b_beta = tl.load(
-                beta_ptr + (i_t * BT + tl.arange(0, BT)) * HV,
-                mask=m_tok,
-                other=0.0,
-            )
-            b_beta_f = tl.sigmoid(b_beta.to(tl.float32))
-            b_v = (b_v_raw.to(tl.float32) * b_beta_f[:, None]).to(b_v_raw.dtype)
-            tl.store(tle.gpu.local_ptr(slot.v), b_v)
-
-            writer.commit(i_t)
-
-    @triton.jit
-    def _musa_strict_kda_state_output_mma_consumer(
-        load_reader,
-        o_ptr,
-        h0,
-        ht,
-        scale,
-        i_v,
-        i_nh,
-        T,
-        HV: tl.constexpr,
-        K: tl.constexpr,
-        V: tl.constexpr,
-        BT: tl.constexpr,
-        BV: tl.constexpr,
-        NT,
-        USE_INITIAL_STATE: tl.constexpr,
-        STORE_FINAL_STATE: tl.constexpr,
-    ):
-        state_dtype: tl.constexpr = tl.bfloat16
-        if USE_INITIAL_STATE:
-            hk_off = (i_v * BV + tl.arange(0, BV))[:, None].to(
-                tl.int64
-            ) * K + tl.arange(0, K)[None, :]
-            b_h = tl.trans(tl.load(h0 + i_nh * K * V + hk_off)).to(tl.float32)
-        else:
-            b_h = tl.zeros([K, BV], dtype=tl.float32)
-
-        for i_t in tl.range(NT):
-            wait = load_reader.wait(i_t)
-            slot = wait.slot
-
-            b_w = tl.load(tle.gpu.local_ptr(slot.w))
-            b_v_raw = tl.load(tle.gpu.local_ptr(slot.v))
-            b_qg = tl.load(tle.gpu.local_ptr(slot.qg))
-            b_kg = tl.load(tle.gpu.local_ptr(slot.kg))
-            b_Aqk = tl.load(tle.gpu.local_ptr(slot.Aqk))
-            b_Akk = tl.load(tle.gpu.local_ptr(slot.Akk))
-            b_gk = tl.load(tle.gpu.local_ptr(slot.gk)).reshape([K])
-
-            m_rows = (i_t * BT + tl.arange(0, BT)) < T
-            b_w = tl.where(m_rows[:, None], b_w, 0)
-            b_qg = tl.where(m_rows[:, None], b_qg, 0)
-            b_kg = tl.where(m_rows[:, None], b_kg, 0)
-
-            b_h_bf = b_h.to(state_dtype)
-
-            b_kh = tl.dot(b_w, b_h_bf).to(tl.float32)
-            b_diff = b_v_raw.to(tl.float32) - b_kh
-            b_v = tl.dot(b_Akk, b_diff.to(state_dtype)).to(tl.float32)
-
-            b_qh = tl.dot(b_qg, b_h_bf).to(tl.float32)
-            b_o = scale * b_qh
-            b_v_cast = b_v.to(state_dtype)
-            b_o += tl.dot(b_Aqk, b_v_cast).to(tl.float32)
-
-            o_off = (i_t * BT + tl.arange(0, BT))[:, None].to(tl.int64) * (HV * V) + (
-                i_v * BV + tl.arange(0, BV)
-            )[None, :]
-            tl.store(
-                o_ptr + o_off, b_o.to(o_ptr.dtype.element_ty), mask=m_rows[:, None]
-            )
-
-            load_reader.release(i_t)
-
-            b_h = b_h * exp2(b_gk)[:, None] + tl.dot(tl.trans(b_kg), b_v_cast).to(
-                tl.float32
-            )
-
-        if STORE_FINAL_STATE:
-            hk_off = (i_v * BV + tl.arange(0, BV))[:, None].to(
-                tl.int64
-            ) * K + tl.arange(0, K)[None, :]
-            tl.store(ht + i_nh * K * V + hk_off, tl.trans(b_h).to(ht.dtype.element_ty))
-
-    STRICT_PIPE_STAGES = tl.constexpr(3)
+    # -------------------------------------------------------------------------
+    # Kernel 2: state propagation + output
+    # -------------------------------------------------------------------------
 
     @triton.heuristics(
         {
@@ -1727,10 +1454,6 @@ if HAS_STRICT_TLE_KDA:
         ws,
         h0,
         ht,
-        ws_host_desc,
-        gk_host_desc,
-        Aqk_host_desc,
-        Akk_host_desc,
         cu_seqlens,
         chunk_offsets,
         scale,
@@ -1741,12 +1464,14 @@ if HAS_STRICT_TLE_KDA:
         V: tl.constexpr,
         BT: tl.constexpr,
         BV: tl.constexpr,
-        USE_HOST_DESCRIPTORS: tl.constexpr,
         USE_INITIAL_STATE: tl.constexpr,
         STORE_FINAL_STATE: tl.constexpr,
         IS_VARLEN: tl.constexpr,
     ):
         i_v, i_nh = tl.program_id(0), tl.program_id(1)
+
+        # K is split into two fixed 64-wide halves below.
+        tl.static_assert(K == 128, "plain strict state_output kernel assumes K=128")
 
         if IS_VARLEN:
             i_n = i_nh // HV
@@ -1756,144 +1481,105 @@ if HAS_STRICT_TLE_KDA:
             T = (eos - bos).to(tl.int32)
             NT = tl.cdiv(T, BT)
             chunk_start = tl.load(chunk_offsets + i_n).to(tl.int32)
+            state_row_start = bos
+            a_base = (i_h * NT_TOTAL + chunk_start).to(tl.int64) * (BT * BT)
         else:
             i_n = i_nh // HV
             i_h = i_nh % HV
             bos = i_n.to(tl.int64) * T
             NT = tl.cdiv(T, BT)
             chunk_start = i_n * NT
-
-        v += (bos * HV + i_h) * V
-        beta += bos * HV + i_h
-        gk += (chunk_start * HV + i_h).to(tl.int64) * K
-        o += (bos * HV + i_h) * V
-        ws_base = ws + (bos * HV + i_h) * 3 * K
-
-        if IS_VARLEN:
-            state_row_start = bos.to(tl.int64)
-        else:
             state_row_start = i_n.to(tl.int64) * NT * BT
-        if USE_HOST_DESCRIPTORS:
-            ws_desc = ws_host_desc
-            gk_desc = gk_host_desc
-            Aqk_desc = Aqk_host_desc
-            Akk_desc = Akk_host_desc
+            a_base = ((i_n * HV + i_h) * NT_TOTAL).to(tl.int64) * (BT * BT)
+
+        o_i = tl.arange(0, BT)
+        o_k1 = tl.arange(0, 64)
+        o_k2 = 64 + tl.arange(0, 64)
+        o_v = i_v * BV + tl.arange(0, BV)
+
+        # The recurrent state is kept as two [64, BV] fp32 halves (matching the
+        # block shape the Triton fallback autotunes to) instead of one
+        # [K, BV] tile, to cut register pressure and shrink dot shapes.
+        hk_off1 = o_v[:, None].to(tl.int64) * K + o_k1[None, :]
+        hk_off2 = o_v[:, None].to(tl.int64) * K + o_k2[None, :]
+        if USE_INITIAL_STATE:
+            b_h1 = tl.trans(tl.load(h0 + i_nh.to(tl.int64) * K * V + hk_off1)).to(
+                tl.float32
+            )
+            b_h2 = tl.trans(tl.load(h0 + i_nh.to(tl.int64) * K * V + hk_off2)).to(
+                tl.float32
+            )
         else:
-            if IS_VARLEN:
-                a_chunk = (i_h * NT_TOTAL + chunk_start) * BT * BT
-            else:
-                a_chunk = (i_n * HV + i_h) * NT_TOTAL * BT * BT
-            Aqk += a_chunk.to(tl.int64)
-            Akk += a_chunk.to(tl.int64)
-            ws_desc = tl.make_tensor_descriptor(
-                ws_base,
-                shape=[T, 3 * K],
-                strides=[HV * 3 * K, 1],
-                block_shape=[BT, K],
-            )
-            gk_desc = tl.make_tensor_descriptor(
-                gk, shape=[NT, K], strides=[HV * K, 1], block_shape=[1, K]
-            )
-            Aqk_desc = tl.make_tensor_descriptor(
-                Aqk,
-                shape=[NT * BT, BT],
-                strides=[BT, 1],
-                block_shape=[BT, BT],
-            )
-            Akk_desc = tl.make_tensor_descriptor(
-                Akk,
-                shape=[NT * BT, BT],
-                strides=[BT, 1],
-                block_shape=[BT, BT],
-            )
+            b_h1 = tl.zeros([64, BV], dtype=tl.float32)
+            b_h2 = tl.zeros([64, BV], dtype=tl.float32)
 
-        w_smem = tle.gpu.alloc(
-            [STRICT_PIPE_STAGES, BT, K], dtype=tl.bfloat16, scope=tle.gpu.smem
-        )
-        v_smem = tle.gpu.alloc(
-            [STRICT_PIPE_STAGES, BT, BV], dtype=tl.bfloat16, scope=tle.gpu.smem
-        )
-        qg_smem = tle.gpu.alloc(
-            [STRICT_PIPE_STAGES, BT, K], dtype=tl.bfloat16, scope=tle.gpu.smem
-        )
-        kg_smem = tle.gpu.alloc(
-            [STRICT_PIPE_STAGES, BT, K], dtype=tl.bfloat16, scope=tle.gpu.smem
-        )
-        Aqk_smem = tle.gpu.alloc(
-            [STRICT_PIPE_STAGES, BT, BT], dtype=tl.bfloat16, scope=tle.gpu.smem
-        )
-        Akk_smem = tle.gpu.alloc(
-            [STRICT_PIPE_STAGES, BT, BT], dtype=tl.bfloat16, scope=tle.gpu.smem
-        )
-        gk_smem = tle.gpu.alloc(
-            [STRICT_PIPE_STAGES, 1, K], dtype=tl.float32, scope=tle.gpu.smem
-        )
+        for i_t in range(NT):
+            token_start = i_t * BT
+            m_rows = (token_start + o_i) < T
 
-        load_pipe = tle.pipe(
-            capacity=STRICT_PIPE_STAGES,
-            scope="cta",
-            name="kda_load",
-            w=w_smem,
-            v=v_smem,
-            qg=qg_smem,
-            kg=kg_smem,
-            Aqk=Aqk_smem,
-            Akk=Akk_smem,
-            gk=gk_smem,
-        )
-        tle.gpu.warp_specialize(
-            [
-                (
-                    _musa_strict_kda_state_output_mma_consumer,
-                    (
-                        load_pipe.reader(),
-                        o,
-                        h0,
-                        ht,
-                        scale,
-                        i_v,
-                        i_nh,
-                        T,
-                        HV,
-                        K,
-                        V,
-                        BT,
-                        BV,
-                        NT,
-                        USE_INITIAL_STATE,
-                        STORE_FINAL_STATE,
-                    ),
-                ),
-                (
-                    _musa_strict_kda_state_output_load_producer,
-                    (
-                        load_pipe.writer(),
-                        ws_desc,
-                        v,
-                        beta,
-                        gk_desc,
-                        Aqk_desc,
-                        Akk_desc,
-                        K,
-                        T,
-                        HV,
-                        V,
-                        BT,
-                        BV,
-                        NT,
-                        i_v,
-                        USE_HOST_DESCRIPTORS,
-                        IS_VARLEN,
-                        NT_TOTAL,
-                        state_row_start,
-                        chunk_start,
-                        i_h,
-                    ),
-                ),
-            ],
-            [4],
-            [64],
-        )
+            # ws rows are padded token positions; columns pack w|qg|kg.
+            ws_row = (state_row_start + token_start + o_i)[:, None].to(tl.int64) * (
+                HV * 3 * K
+            ) + i_h * 3 * K
+            b_w1 = tl.load(ws + ws_row + o_k1[None, :])
+            b_w2 = tl.load(ws + ws_row + o_k2[None, :])
+            b_qg1 = tl.load(ws + ws_row + K + o_k1[None, :])
+            b_qg2 = tl.load(ws + ws_row + K + o_k2[None, :])
+            b_kg1 = tl.load(ws + ws_row + 2 * K + o_k1[None, :])
+            b_kg2 = tl.load(ws + ws_row + 2 * K + o_k2[None, :])
+
+            a_off = a_base + i_t * (BT * BT) + o_i[:, None] * BT + o_i[None, :]
+            b_Aqk = tl.load(Aqk + a_off)
+            b_Akk = tl.load(Akk + a_off)
+
+            gk_off = ((chunk_start + i_t) * HV + i_h).to(tl.int64) * K
+            b_gk1 = tl.load(gk + gk_off + o_k1)
+            b_gk2 = tl.load(gk + gk_off + o_k2)
+
+            v_off = ((bos + token_start + o_i)[:, None] * HV + i_h).to(
+                tl.int64
+            ) * V + o_v[None, :]
+            b_v_raw = tl.load(v + v_off, mask=m_rows[:, None], other=0.0)
+            b_beta = tl.load(
+                beta + ((bos + token_start + o_i) * HV + i_h).to(tl.int64),
+                mask=m_rows,
+                other=0.0,
+            )
+            # Match the ws producer: v * sigmoid(beta) rounded to input dtype.
+            b_vb = (
+                b_v_raw.to(tl.float32) * tl.sigmoid(b_beta.to(tl.float32))[:, None]
+            ).to(b_v_raw.dtype)
+
+            b_w1 = tl.where(m_rows[:, None], b_w1, 0)
+            b_w2 = tl.where(m_rows[:, None], b_w2, 0)
+            b_qg1 = tl.where(m_rows[:, None], b_qg1, 0)
+            b_qg2 = tl.where(m_rows[:, None], b_qg2, 0)
+            b_kg1 = tl.where(m_rows[:, None], b_kg1, 0)
+            b_kg2 = tl.where(m_rows[:, None], b_kg2, 0)
+
+            b_h1_bf = b_h1.to(tl.bfloat16)
+            b_h2_bf = b_h2.to(tl.bfloat16)
+            b_kh = tl.dot(b_w1, b_h1_bf) + tl.dot(b_w2, b_h2_bf)
+            b_diff = b_vb.to(tl.float32) - b_kh
+            b_v = tl.dot(b_Akk, b_diff.to(tl.bfloat16))
+            b_qh = tl.dot(b_qg1, b_h1_bf) + tl.dot(b_qg2, b_h2_bf)
+            b_o = scale * b_qh + tl.dot(b_Aqk, b_v.to(tl.bfloat16))
+
+            tl.store(o + v_off, b_o.to(o.dtype.element_ty), mask=m_rows[:, None])
+
+            b_v16 = b_v.to(tl.bfloat16)
+            b_h1 = b_h1 * exp2(b_gk1)[:, None] + tl.dot(tl.trans(b_kg1), b_v16)
+            b_h2 = b_h2 * exp2(b_gk2)[:, None] + tl.dot(tl.trans(b_kg2), b_v16)
+
+        if STORE_FINAL_STATE:
+            tl.store(
+                ht + i_nh.to(tl.int64) * K * V + hk_off1,
+                tl.trans(b_h1).to(ht.dtype.element_ty),
+            )
+            tl.store(
+                ht + i_nh.to(tl.int64) * K * V + hk_off2,
+                tl.trans(b_h2).to(ht.dtype.element_ty),
+            )
 
     def _musa_strict_kda_fwd_state_output(
         v: torch.Tensor,
@@ -1907,6 +1593,7 @@ if HAS_STRICT_TLE_KDA:
         output_final_state: bool = False,
         cu_seqlens: torch.LongTensor | None = None,
         chunk_size: int = 32,
+        _pinned_cfg: tuple | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         B, _, HV, packed_K = ws.shape
         K = packed_K // 3
@@ -1938,67 +1625,55 @@ if HAS_STRICT_TLE_KDA:
             else ws.new_empty(1, dtype=torch.float32)
         )
 
-        use_host_descriptors = TensorDescriptor is not None
-        if use_host_descriptors:
-            NT_total = ws.shape[1] // BT
-            descriptor_rows = B * HV * NT_total * BT
-            ws_desc_arg = TensorDescriptor(
-                ws,
-                shape=[descriptor_rows, HV * 3 * K],
-                strides=[HV * 3 * K, 1],
-                block_shape=[BT, K],
+        def _launch(BV: int, num_warps: int, num_stages: int) -> None:
+            _musa_strict_kda_fwd_state_output_kernel[(triton.cdiv(V, BV), N * HV)](
+                v=v,
+                beta=beta,
+                gk=gk,
+                Aqk=Aqk,
+                Akk=Akk,
+                o=o,
+                ws=ws,
+                h0=h0_arg,
+                ht=ht_arg,
+                cu_seqlens=cu_seqlens,
+                chunk_offsets=chunk_offsets,
+                scale=scale,
+                T=T_actual,
+                NT_TOTAL=ws.shape[1] // BT,
+                HV=HV,
+                K=K,
+                V=V,
+                BT=BT,
+                BV=BV,
+                num_warps=num_warps,
+                num_stages=num_stages,
             )
-            gk_desc_arg = TensorDescriptor(
-                gk,
-                shape=[gk.shape[0], HV * K],
-                strides=[HV * K, 1],
-                block_shape=[1, K],
-            )
-            Aqk_desc_arg = TensorDescriptor(
-                Aqk,
-                shape=[descriptor_rows, BT],
-                strides=[BT, 1],
-                block_shape=[BT, BT],
-            )
-            Akk_desc_arg = TensorDescriptor(
-                Akk,
-                shape=[descriptor_rows, BT],
-                strides=[BT, 1],
-                block_shape=[BT, BT],
-            )
-        else:
-            ws_desc_arg = ws
-            gk_desc_arg = gk
-            Aqk_desc_arg = Aqk
-            Akk_desc_arg = Akk
 
-        _musa_strict_kda_fwd_state_output_kernel[(1, N * HV)](
-            v=v,
-            beta=beta,
-            gk=gk,
-            Aqk=Aqk,
-            Akk=Akk,
-            o=o,
-            ws=ws,
-            h0=h0_arg,
-            ht=ht_arg,
-            ws_host_desc=ws_desc_arg,
-            gk_host_desc=gk_desc_arg,
-            Aqk_host_desc=Aqk_desc_arg,
-            Akk_host_desc=Akk_desc_arg,
-            cu_seqlens=cu_seqlens,
-            chunk_offsets=chunk_offsets,
-            scale=scale,
-            T=T_actual,
-            NT_TOTAL=ws.shape[1] // BT,
-            HV=HV,
-            K=K,
-            V=V,
-            BT=BT,
-            BV=128,
-            USE_HOST_DESCRIPTORS=use_host_descriptors,
-            num_warps=4,
+        if _pinned_cfg is not None:
+            # Config chosen by in-pipeline tuning at the wrapper level; this
+            # is the metric that matters (standalone kernel2 timing misses
+            # scheduling/L2 effects that only appear after kernel1 runs).
+            _launch(*_pinned_cfg)
+            return o, final_state
+
+        # Standalone fallback: reached only when kernel2 is launched without
+        # the wrapper.
+        tune_key = (
+            "strict-solo",
+            HV,
+            K,
+            V,
+            BT,
+            cu_seqlens is not None,
+            h0_arg.numel() > 1,
+            ht_arg.numel() > 1,
         )
+        cfg = _KDA_SO_BEST.get(tune_key)
+        if cfg is None:
+            cfg = _kda_tune_state_output(_launch, _kda_so_candidates(V))
+            _KDA_SO_BEST[tune_key] = cfg
+        _launch(*cfg)
 
         return o, final_state
 
@@ -2043,8 +1718,6 @@ def musa_chunk_kda_fwd_infer_strict_tle(
     if reason is not None:
         raise ValueError(reason)
 
-    triton.set_allocator(_allocate_triton_workspace)
-
     if scale is None:
         scale = q.shape[-1] ** -0.5
 
@@ -2065,6 +1738,52 @@ def musa_chunk_kda_fwd_infer_strict_tle(
         dt_bias=dt_bias,
     )
 
+    pipe_key = (
+        "strict-pipe",
+        q.shape[2],
+        q.shape[3],
+        v.shape[-1],
+        chunk_size,
+        cu_seqlens is not None,
+        initial_state is not None,
+        bool(output_final_state),
+    )
+    pinned_cfg = _KDA_SO_BEST.get(pipe_key)
+    if pinned_cfg is None:
+        candidates = _kda_so_candidates(v.shape[-1])
+
+        def run_once(*cfg):
+            ws_r, Aqk_r, Akk_r, g_last_r = _musa_strict_kda_fwd_intra(
+                q=q,
+                k=k,
+                g=g,
+                beta=beta,
+                scale=scale,
+                cu_seqlens=cu_seqlens,
+                chunk_indices=chunk_indices,
+                chunk_size=chunk_size,
+                lower_bound=lower_bound,
+                A_log=A_log,
+                dt_bias=dt_bias,
+            )
+            _musa_strict_kda_fwd_state_output(
+                v=v,
+                beta=beta,
+                Akk=Akk_r,
+                gk=g_last_r,
+                Aqk=Aqk_r,
+                ws=ws_r,
+                scale=scale,
+                initial_state=initial_state,
+                output_final_state=output_final_state,
+                cu_seqlens=cu_seqlens,
+                chunk_size=chunk_size,
+                _pinned_cfg=cfg,
+            )
+
+        pinned_cfg = _kda_tune_state_output(run_once, candidates)
+        _KDA_SO_BEST[pipe_key] = pinned_cfg
+
     return _musa_strict_kda_fwd_state_output(
         v=v,
         beta=beta,
@@ -2077,6 +1796,7 @@ def musa_chunk_kda_fwd_infer_strict_tle(
         output_final_state=output_final_state,
         cu_seqlens=cu_seqlens,
         chunk_size=chunk_size,
+        _pinned_cfg=pinned_cfg,
     )
 
 
@@ -2103,14 +1823,13 @@ def _softplus(x):
         "HAS_DT_BIAS": lambda args: args["dt_bias"] is not None,
     }
 )
+# The search space comes from `runtime.get_tuned_config("chunk_kda_intra")`
+# (re-exported as _INTRA_TUNED_CONFIGS, which also honours the
+# FG_KDA_INTRA_* env pins).  This stays on plain Triton autotune: libtuner
+# issues two SQLite ConfigCache lookups on every launch (~1.8 ms on MUSA),
+# which would dominate these sub-millisecond kernels.
 @triton.autotune(
-    configs=[
-        triton.Config({"BK": BK, "BV": BV}, num_warps=num_warps, num_stages=num_stages)
-        for BK in [16, 32, 64]
-        for BV in [16, 32, 64]
-        for num_warps in [1, 2, 4]
-        for num_stages in [1, 2, 4]
-    ],
+    configs=_INTRA_TUNED_CONFIGS,
     key=["H", "HV", "K", "V", "BT"],
 )
 @triton.jit(do_not_specialize=["T"])
@@ -2399,12 +2118,12 @@ def _musa_kda_fwd_intra_triton(
         "IS_VARLEN": lambda args: args["cu_seqlens"] is not None,
     }
 )
+# The search space comes from `runtime.get_tuned_config("chunk_kda_ho")`
+# (re-exported as _HO_TUNED_CONFIGS, which also honours the FG_KDA_HO_* env
+# pins).  Plain Triton autotune for the same SQLite-cost reason as the
+# intra kernel above.
 @triton.autotune(
-    configs=[
-        triton.Config({"BV": BV}, num_warps=num_warps)
-        for BV in [32, 64]
-        for num_warps in [2, 4, 8]
-    ],
+    configs=_HO_TUNED_CONFIGS,
     key=["HV", "K", "V", "BT"],
 )
 @triton.jit(do_not_specialize=["T"])
@@ -2720,6 +2439,128 @@ def _musa_kda_fwd_h_o_triton_kernel(
                 )
 
 
+# ---------------------------------------------------------------------------
+# Single-accumulator variant of the state/output kernel
+# ---------------------------------------------------------------------------
+# The kernel above keeps the state as one [64, BV] tile per 64 columns of K and
+# therefore issues two chained dots per operand (`v_new`, `o`, `h += kg^T v_new`)
+# inside the serial loop, i.e. five dots per 32-token step.  Because every one
+# of them accumulates into the same result, holding K in a single [K, BV] tile
+# is free in registers (K*BV floats either way, K in {64, 128}) but turns each
+# pair into a single dot: three dots per step, and one accumulator chain instead
+# of two.  The recurrence at (1, 8192, 8, 128, 128) is latency bound (256 serial
+# steps over 16 programs), so shortening the step matters more than bytes.
+#
+# Only used for the non state-v-first layout without varlen, which is what the
+# cumulative-g entry drives; everything else keeps the kernel above.
+
+
+@triton.heuristics(
+    {
+        "USE_INITIAL_STATE": lambda args: args["h0"] is not None,
+        "STORE_FINAL_STATE": lambda args: args["ht"] is not None,
+    }
+)
+@triton.autotune(
+    configs=_HO_TUNED_CONFIGS,
+    key=["HV", "K", "V", "BT"],
+)
+@triton.jit(do_not_specialize=["T"])
+def _musa_kda_fwd_h_o_unified_kernel(
+    kg,
+    w,
+    u,
+    gk,
+    qg,
+    Aqk,
+    o,
+    h0,
+    ht,
+    scale,
+    T,
+    HV: tl.constexpr,
+    K: tl.constexpr,
+    V: tl.constexpr,
+    BT: tl.constexpr,
+    BV: tl.constexpr,
+    USE_INITIAL_STATE: tl.constexpr,
+    STORE_FINAL_STATE: tl.constexpr,
+):
+    i_v, i_nh = tl.program_id(0), tl.program_id(1)
+    i_n = i_nh // HV
+    i_h = i_nh % HV
+    bos = i_n * T
+    NT = tl.cdiv(T, BT)
+
+    kg += (bos * HV + i_h).to(tl.int64) * K
+    w += (bos * HV + i_h).to(tl.int64) * K
+    u += (bos * HV + i_h).to(tl.int64) * V
+    gk += (bos * HV + i_h).to(tl.int64) * K
+    qg += (bos * HV + i_h).to(tl.int64) * K
+    Aqk += (bos * HV + i_h).to(tl.int64) * BT
+    o += (bos * HV + i_h).to(tl.int64) * V
+
+    o_i = tl.arange(0, BT)
+    o_k = tl.arange(0, K)
+    o_bv = i_v * BV + tl.arange(0, BV)
+    m_v = o_bv < V
+
+    hk_off = o_k[:, None].to(tl.int64) * V + o_bv[None, :]
+    b_h = tl.zeros([K, BV], dtype=tl.float32)
+    if USE_INITIAL_STATE:
+        b_h += tl.load(h0 + i_nh * K * V + hk_off, mask=m_v[None, :], other=0.0).to(
+            tl.float32
+        )
+
+    for i_t in range(NT):
+        token_start = i_t * BT
+        o_c = token_start + o_i
+        m_t = o_c < T
+        m_tv = m_t[:, None] & m_v[None, :]
+
+        # v_new = u - w @ h
+        w_off = o_c[:, None].to(tl.int64) * (HV * K) + o_k[None, :]
+        b_w = tl.load(w + w_off, mask=m_t[:, None], other=0.0)
+        b_v = tl.dot(b_w, b_h.to(b_w.dtype))
+        u_off = o_c[:, None].to(tl.int64) * (HV * V) + o_bv[None, :]
+        b_v = tl.load(u + u_off, mask=m_tv, other=0.0) - b_v
+
+        # output = scale * qg @ h + Aqk @ v_new
+        b_qg = tl.load(qg + w_off, mask=m_t[:, None], other=0.0)
+        b_o = tl.dot(b_qg, b_h.to(b_qg.dtype)) * scale
+        aqk_off = o_c[:, None].to(tl.int64) * (HV * BT) + o_i[None, :]
+        b_Aqk = tl.load(Aqk + aqk_off, mask=m_t[:, None], other=0.0)
+        b_o += tl.dot(b_Aqk.to(b_v.dtype), b_v)
+        tl.store(o + u_off, b_o.to(o.dtype.element_ty), mask=m_tv)
+
+        # decay: h *= exp2(gk_last)
+        last_idx = tl.minimum(token_start + BT, T) - 1
+        b_gk_last = tl.load(gk + last_idx * (HV * K) + o_k).to(tl.float32)
+        b_h *= exp2(b_gk_last)[:, None]
+
+        # state update: h += kg^T @ v_new
+        b_v = b_v.to(kg.dtype.element_ty)
+        kg_off = o_k[:, None] + o_c[None, :].to(tl.int64) * (HV * K)
+        b_kg = tl.load(kg + kg_off, mask=m_t[None, :], other=0.0)
+        b_h += tl.dot(b_kg, b_v)
+
+    if STORE_FINAL_STATE:
+        tl.store(
+            ht + i_nh * K * V + hk_off,
+            b_h.to(ht.dtype.element_ty),
+            mask=m_v[None, :],
+        )
+
+
+def _ho_unified_enabled(state_v_first, cu_seqlens, chunk_indices, K):
+    if state_v_first or cu_seqlens is not None or chunk_indices is not None:
+        return False
+    if K > 128:
+        return False
+    raw = os.environ.get("FG_KDA_HO_UNIFIED", "1").strip().lower()
+    return raw not in ("0", "off", "false")
+
+
 def _musa_kda_fwd_h_o_triton(
     kg,
     w,
@@ -2756,10 +2597,33 @@ def _musa_kda_fwd_h_o_triton(
         else:
             final_state = kg.new_zeros(N, HV, K, V, dtype=torch.float32)
 
-    o = torch.zeros(B, T, HV, V, device=kg.device, dtype=u.dtype)
+    # Every element of `o` is written by the kernel below: the store is masked to
+    # the live tokens and V columns, so no zero fill is needed (the memset cost
+    # ~10 us of the 2.3 ms call at (1, 8192, 8, 128, 128)).
+    o = torch.empty(B, T, HV, V, device=kg.device, dtype=u.dtype)
 
     def grid(meta):
         return (triton.cdiv(V, meta["BV"]), N * HV)
+
+    if _ho_unified_enabled(state_v_first, cu_seqlens, chunk_indices, K):
+        _musa_kda_fwd_h_o_unified_kernel[grid](
+            kg=kg,
+            w=w,
+            u=u,
+            gk=gk,
+            qg=qg,
+            Aqk=Aqk,
+            o=o,
+            h0=initial_state,
+            ht=final_state,
+            scale=scale,
+            T=T,
+            HV=HV,
+            K=K,
+            V=V,
+            BT=BT,
+        )
+        return o, final_state
 
     _musa_kda_fwd_h_o_triton_kernel[grid](
         kg=kg,
@@ -2906,10 +2770,8 @@ def _musa_validate_chunk_kda_inputs(
         raise ValueError(f"g must have shape {(B, T, HV, K)}, got {tuple(g.shape)}")
     if beta.shape != (B, T, HV):
         raise ValueError(f"beta must have shape {(B, T, HV)}, got {tuple(beta.shape)}")
-    if K not in (64, 128, 192, 256):
-        raise ValueError(
-            f"chunk_kda TLE path requires K in {{64, 128, 192, 256}}, got {K}"
-        )
+    if K not in (64, 128, 256):
+        raise ValueError(f"chunk_kda TLE path requires K in {{64, 128, 256}}, got {K}")
     if V <= 0:
         raise ValueError(f"chunk_kda TLE path requires V > 0, got {V}")
     if HV < H or HV % H != 0:
@@ -2998,6 +2860,32 @@ def chunk_kda(
     """
     A_log = kwargs.get("A_log")
     dt_bias = kwargs.get("dt_bias")
+
+    if chunk_size != 32:
+        # The TLE kernels are specialised for a 32-token chunk, but a 16-token
+        # chunk is the default of the shared entry points (and of the model).
+        # Keep those calls working through the portable plain-Triton forward
+        # instead of rejecting them outright.
+        return musa_chunk_kda_fwd_infer_triton(
+            q=q,
+            k=k,
+            v=v,
+            g=g,
+            beta=beta,
+            scale=scale,
+            initial_state=initial_state,
+            output_final_state=output_final_state,
+            use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+            use_gate_in_kernel=use_gate_in_kernel,
+            use_beta_sigmoid_in_kernel=use_beta_sigmoid_in_kernel,
+            state_v_first=state_v_first,
+            cu_seqlens=cu_seqlens,
+            chunk_size=chunk_size,
+            safe_gate=safe_gate,
+            lower_bound=lower_bound,
+            A_log=A_log,
+            dt_bias=dt_bias,
+        )
 
     _musa_validate_chunk_kda_inputs(
         q=q,
@@ -3104,3 +2992,325 @@ def chunk_kda(
         A_log=A_log,
         dt_bias=dt_bias,
     )
+
+
+# =============================================================================
+# Public entry adapters for the shared (merged) KDA forward names
+# =============================================================================
+
+
+def chunk_kda_fwd(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    scale: float,
+    initial_state: torch.Tensor,
+    output_final_state: bool,
+    cu_seqlens: torch.Tensor | None = None,
+    use_qk_l2norm_in_kernel: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """FLA-compatible forward with an already-activated gate and beta.
+
+    Same contract as ``flaggems_vllm.ops.FLA.chunk_kda.chunk_kda_fwd``: ``g``
+    is a per-token natural-log gate (the kernel cumsums it and applies
+    ``RCP_LN2``) and ``beta`` is already sigmoid-activated, so the intra kernel
+    skips both activation passes. ``initial_state``/``ht`` stay V-first
+    (``[N, H, V, K]``).
+
+    The TLE paths cannot serve this entry: they activate the gate internally,
+    which would square an already-activated gate. The MUSA plain-Triton
+    kernels keep the MUSA autotune configs, so this remains faster than
+    falling through to the generic backend implementation.
+    """
+    return musa_chunk_kda_fwd_infer_triton(
+        q=q,
+        k=k,
+        v=v,
+        g=g,
+        beta=beta,
+        scale=scale,
+        initial_state=initial_state,
+        output_final_state=output_final_state,
+        use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+        use_gate_in_kernel=False,
+        use_beta_sigmoid_in_kernel=False,
+        state_v_first=True,
+        cu_seqlens=cu_seqlens,
+        chunk_size=_musa_chunk_for(q.shape[1], cu_seqlens=cu_seqlens),
+    )
+
+
+def chunk_kda_fwd_with_cumulative_g(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    scale: float | None = None,
+    initial_state: torch.Tensor | None = None,
+    output_final_state: bool = False,
+    cu_seqlens: torch.LongTensor | None = None,
+    chunk_indices: torch.LongTensor | None = None,
+    chunk_size: int | None = None,
+    safe_gate: bool = False,
+    out: torch.Tensor | None = None,
+    checkpoint_state: torch.Tensor | None = None,
+    checkpoint_offsets: torch.Tensor | None = None,
+    state_v_first: bool = False,
+    return_h: bool = False,
+    use_qk_l2norm_in_kernel: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Cumulative-gate forward with an already-activated gate and beta.
+
+    ``g`` is the chunk-local cumulative gate already scaled by ``RCP_LN2`` and
+    ``beta`` is already sigmoid-activated, the contract of vLLM's
+    ``_chunk_kda_fwd_with_cumulative_g``.  ``state_v_first=False`` keeps the
+    K-first state layout that entry uses.  ``chunk_size`` defaults to the widest
+    chunk the token axis allows (32 when it divides evenly, else 16) and must
+    match the chunk width ``g`` was cumsummed with.
+
+    The MUSA intra kernel applies the gate activation itself, so it cannot
+    express this contract; the intra pass therefore runs the tree kernel-level
+    ``_kda_fwd_intra_triton`` with ``cumulative_g=True`` and the analytic
+    chunk-size span.  The state/output pass stays on the MUSA h/o kernel, which
+    is where the MUSA-specific tiling lives.  No ``*_infer_*`` wrapper is
+    involved.
+
+    ``safe_gate`` is accepted for signature parity: with a cumulative ``g`` the
+    activation already happened, so it cannot change the result.
+    """
+    if any(
+        t is not None and t.requires_grad for t in (q, k, v, g, beta, initial_state)
+    ):
+        raise RuntimeError(
+            "chunk_kda_fwd_with_cumulative_g only supports inference/no-grad mode"
+        )
+    if checkpoint_state is not None or checkpoint_offsets is not None:
+        raise NotImplementedError(
+            "checkpoint_state/checkpoint_offsets are not supported: FlagGems "
+            "does not materialise per-segment states"
+        )
+    if return_h:
+        raise NotImplementedError(
+            "chunk_kda_fwd_with_cumulative_g does not materialise per-chunk states"
+        )
+    if chunk_size is None:
+        chunk_size = _musa_chunk_for(q.shape[1], cu_seqlens=cu_seqlens)
+    if chunk_size not in (16, 32):
+        raise ValueError(
+            "chunk_kda_fwd_with_cumulative_g on MUSA requires chunk_size in "
+            f"{{16, 32}}, got {chunk_size}"
+        )
+    if _forced_generic():
+        return _generic_cumulative_g_fwd(
+            q=q,
+            k=k,
+            v=v,
+            g=g,
+            beta=beta,
+            scale=scale,
+            initial_state=initial_state,
+            output_final_state=output_final_state,
+            cu_seqlens=cu_seqlens,
+            chunk_indices=chunk_indices,
+            chunk_size=chunk_size,
+            safe_gate=safe_gate,
+            out=out,
+            checkpoint_state=checkpoint_state,
+            checkpoint_offsets=checkpoint_offsets,
+            state_v_first=state_v_first,
+            return_h=return_h,
+            use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+        )
+
+    if scale is None:
+        scale = q.shape[-1] ** -0.5
+    if chunk_indices is None and cu_seqlens is not None:
+        chunk_indices = prepare_chunk_indices(cu_seqlens, chunk_size)
+
+    w, u, qg, kg, Aqk, Akk, g_cumsum = _kda_fwd_intra_triton(
+        q=q,
+        k=k,
+        v=v,
+        g=g,
+        beta=beta,
+        scale=scale,
+        cu_seqlens=cu_seqlens,
+        chunk_indices=chunk_indices,
+        chunk_size=chunk_size,
+        lower_bound=None,
+        A_log=None,
+        dt_bias=None,
+        use_qk_l2norm=use_qk_l2norm_in_kernel,
+        apply_beta_sigmoid=False,
+        cumulative_g=True,
+        rebase_g=False,
+        span_pt=chunk_size * RCP_LN2 * 5.0,
+    )
+
+    o, final_state = _musa_kda_fwd_h_o_triton(
+        kg=kg,
+        w=w,
+        u=u,
+        gk=g_cumsum,
+        qg=qg,
+        Aqk=Aqk,
+        scale=scale,
+        initial_state=initial_state,
+        output_final_state=output_final_state,
+        state_v_first=state_v_first,
+        cu_seqlens=cu_seqlens,
+        chunk_indices=chunk_indices,
+        chunk_size=chunk_size,
+    )
+
+    if out is not None:
+        out.copy_(o)
+        o = out
+    return o, final_state
+
+
+def chunk_kda_with_fused_gate_fwd(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    raw_g: torch.Tensor,
+    raw_beta: torch.Tensor,
+    A_log: torch.Tensor,
+    g_bias: torch.Tensor | None = None,
+    scale: float | None = None,
+    initial_state: torch.Tensor | None = None,
+    output_final_state: bool = False,
+    lower_bound: float | None = None,
+    cu_seqlens: torch.LongTensor | None = None,
+    out: torch.Tensor | None = None,
+    checkpoint_state: torch.Tensor | None = None,
+    checkpoint_offsets: torch.Tensor | None = None,
+    chunk_size: int | None = None,
+    state_v_first: bool = True,
+    return_h: bool = False,
+    use_qk_l2norm_in_kernel: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Fused-gate KDA forward with the shared entry's signature/defaults.
+
+    ``raw_beta`` holds pre-sigmoid logits and ``raw_g`` the pre-activation gate;
+    the kernels apply the gate activation (bounded when ``lower_bound`` is not
+    None, softplus otherwise), the in-chunk cumsum and the ``RCP_LN2`` rescale
+    internally, mirroring vLLM's ``chunk_kda_with_fused_gate_fwd``.
+
+    ``chunk_size`` defaults to the same 32-when-divisible / otherwise 16 choice
+    as the other merged entries (``_musa_chunk_for``) and is forwarded to the
+    MUSA plain-Triton kernels.  An explicit 32 also enables the strict TLE path
+    when the bf16/K=V=128/no-GVA production constraints hold, while the auto
+    default stays on plain Triton to match ``chunk_kda_fwd``; 64 is accepted
+    because vLLM's ``FLA_CHUNK_SIZE`` uses it.
+    """
+    explicit_chunk = chunk_size is not None
+    chunk_size = _musa_chunk_for(q.shape[1], chunk_size, cu_seqlens)
+    if checkpoint_state is not None or checkpoint_offsets is not None:
+        raise NotImplementedError(
+            "checkpoint_state/checkpoint_offsets are not supported: FlagGems "
+            "does not materialise per-segment states"
+        )
+    if return_h:
+        raise NotImplementedError(
+            "chunk_kda_with_fused_gate_fwd does not materialise per-chunk states"
+        )
+    if chunk_size not in (16, 32, 64):
+        raise NotImplementedError(
+            "chunk_kda_with_fused_gate_fwd on MUSA supports chunk_size 16, 32 "
+            f"or 64, got {chunk_size}"
+        )
+    if A_log is None:
+        raise ValueError(
+            "chunk_kda_with_fused_gate_fwd requires A_log: the gate is "
+            "activated inside the kernel"
+        )
+
+    safe_gate = lower_bound is not None
+    backend = _chunk_kda_backend()
+    o = None
+    final_state = None
+    if (
+        explicit_chunk
+        and chunk_size == 32
+        and safe_gate
+        and state_v_first
+        and use_qk_l2norm_in_kernel
+        and backend in {"auto", "strict_tle"}
+    ):
+        strict_tle_reason = musa_strict_tle_input_error(
+            q=q,
+            k=k,
+            v=v,
+            g=raw_g,
+            beta=raw_beta,
+            initial_state=initial_state,
+            use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+            use_gate_in_kernel=True,
+            use_beta_sigmoid_in_kernel=True,
+            allow_neg_eigval=False,
+            state_v_first=state_v_first,
+            cu_seqlens=cu_seqlens,
+            safe_gate=safe_gate,
+            lower_bound=lower_bound,
+            A_log=A_log,
+            dt_bias=g_bias,
+            chunk_size=chunk_size,
+        )
+        if strict_tle_reason is None:
+            o, final_state = musa_chunk_kda_fwd_infer_strict_tle(
+                q=q,
+                k=k,
+                v=v,
+                g=raw_g,
+                beta=raw_beta,
+                scale=scale,
+                initial_state=initial_state,
+                output_final_state=output_final_state,
+                state_v_first=state_v_first,
+                cu_seqlens=cu_seqlens,
+                chunk_size=chunk_size,
+                safe_gate=safe_gate,
+                lower_bound=lower_bound,
+                A_log=A_log,
+                dt_bias=g_bias,
+            )
+
+    if o is None:
+        o, final_state = musa_chunk_kda_fwd_infer_triton(
+            q=q,
+            k=k,
+            v=v,
+            g=raw_g,
+            beta=raw_beta,
+            scale=scale,
+            initial_state=initial_state,
+            output_final_state=output_final_state,
+            use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+            use_gate_in_kernel=True,
+            use_beta_sigmoid_in_kernel=True,
+            state_v_first=state_v_first,
+            cu_seqlens=cu_seqlens,
+            chunk_size=chunk_size,
+            safe_gate=safe_gate,
+            lower_bound=lower_bound if safe_gate else None,
+            A_log=A_log,
+            dt_bias=g_bias,
+        )
+
+    if out is not None:
+        out.copy_(o)
+        o = out
+    return o, final_state
+
+
+# Both gate entries are single elementwise launches with no chunking, layout or
+# measurement decision to make, and MUSA has no specialised variant of those
+# kernels, so there is nothing for this backend to own: keep the tree
+# implementations behind the MUSA names so callers see the same entry points on
+# every backend.
+fused_kda_gate = _generic_fused_kda_gate
+fused_kda_gate_beta = _generic_fused_kda_gate_beta
