@@ -16,6 +16,16 @@ import torch
 import triton
 import triton.language as tl
 
+try:
+    from triton.language.extra.cann import libdevice
+except ImportError:
+    from triton.language.extra import libdevice
+
+
+@triton.jit
+def _quant_to_int8(v):
+    return libdevice.rint(v).to(tl.int8, overflow_mode="saturate")
+
 
 @triton.jit
 def _quant_static_kernel(
@@ -31,14 +41,12 @@ def _quant_static_kernel(
     offs = pid * BLOCK + tl.arange(0, BLOCK)
     mask = offs < total
     x = tl.load(input_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-    s = tl.load(scale_ptr)
-    q = x * (1.0 / s)
+    s = tl.load(scale_ptr).to(tl.float32)
+    q = x / s
     if not SYMMETRIC:
         a = tl.load(azp_ptr).to(tl.float32)
-        q = q + a
-    q = tl.floor(q + 0.5)
-    q = tl.minimum(tl.maximum(q, -128.0), 127.0)
-    tl.store(output_ptr + offs, q.to(tl.int8), mask=mask)
+        q = libdevice.rint(q) + a
+    tl.store(output_ptr + offs, _quant_to_int8(q), mask=mask)
 
 
 @triton.jit
@@ -63,21 +71,20 @@ def _quant_dynamic_kernel(
             m = tl.max(tl.abs(x), axis=0)
             inv = tl.where(m == 0.0, 0.0, 127.0 / m)
             tl.store(scale_out_ptr + row, m / 127.0)
-            q = tl.floor(x * inv + 0.5)
+            q = x * inv
         else:
             mx = tl.max(x, axis=0)
             mn = tl.min(x, axis=0)
             s = (mx - mn) / 255.0
             s_safe = tl.where(s > 0.0, s, 1.0)
-            azp_f = tl.floor(-128.0 - mn / s_safe + 0.5)
+            azp_f = libdevice.rint(-128.0 - mn / s_safe)
             azp_i = tl.minimum(tl.maximum(azp_f, -2147483648.0), 2147483647.0).to(
                 tl.int32
             )
             tl.store(scale_out_ptr + row, s)
             tl.store(azp_out_ptr + row, azp_i)
-            q = tl.floor(x / s_safe + 0.5) + azp_i.to(tl.float32)
-        q = tl.minimum(tl.maximum(q, -128.0), 127.0)
-        tl.store(output_ptr + offs, q.to(tl.int8), mask=mask)
+            q = libdevice.rint(x / s_safe) + azp_i.to(tl.float32)
+        tl.store(output_ptr + offs, _quant_to_int8(q), mask=mask)
     else:
         if SYMMETRIC:
             m = tl.zeros([], tl.float32)
@@ -92,9 +99,7 @@ def _quant_dynamic_kernel(
                 offs = base + i + tl.arange(0, BLOCK)
                 mask = (i + tl.arange(0, BLOCK)) < N
                 x = tl.load(input_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-                q = tl.floor(x * inv + 0.5)
-                q = tl.minimum(tl.maximum(q, -128.0), 127.0)
-                tl.store(output_ptr + offs, q.to(tl.int8), mask=mask)
+                tl.store(output_ptr + offs, _quant_to_int8(x * inv), mask=mask)
         else:
             mx = tl.full([], -float("inf"), tl.float32)
             mn = tl.full([], float("inf"), tl.float32)
@@ -106,7 +111,7 @@ def _quant_dynamic_kernel(
                 mn = tl.minimum(mn, tl.min(x, axis=0))
             s = (mx - mn) / 255.0
             s_safe = tl.where(s > 0.0, s, 1.0)
-            azp_f = tl.floor(-128.0 - mn / s_safe + 0.5)
+            azp_f = libdevice.rint(-128.0 - mn / s_safe)
             azp_i = tl.minimum(tl.maximum(azp_f, -2147483648.0), 2147483647.0).to(
                 tl.int32
             )
@@ -116,9 +121,8 @@ def _quant_dynamic_kernel(
                 offs = base + i + tl.arange(0, BLOCK)
                 mask = (i + tl.arange(0, BLOCK)) < N
                 x = tl.load(input_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-                q = tl.floor(x / s_safe + 0.5) + azp_i.to(tl.float32)
-                q = tl.minimum(tl.maximum(q, -128.0), 127.0)
-                tl.store(output_ptr + offs, q.to(tl.int8), mask=mask)
+                q = libdevice.rint(x / s_safe) + azp_i.to(tl.float32)
+                tl.store(output_ptr + offs, _quant_to_int8(q), mask=mask)
 
 
 @triton.jit
@@ -140,9 +144,7 @@ def _quant_dynamic_sym2(
     m = tl.max(tl.abs(x), axis=0)
     inv = tl.where(m == 0.0, 0.0, 127.0 / m)
     tl.store(scale_out_ptr + row0, m / 127.0)
-    q = tl.floor(x * inv + 0.5)
-    q = tl.minimum(tl.maximum(q, -128.0), 127.0)
-    tl.store(output_ptr + offs, q.to(tl.int8), mask=mask)
+    tl.store(output_ptr + offs, _quant_to_int8(x * inv), mask=mask)
 
     row1 = row0 + 1
     if row1 < TOTAL_R:
@@ -152,9 +154,7 @@ def _quant_dynamic_sym2(
         m = tl.max(tl.abs(x), axis=0)
         inv = tl.where(m == 0.0, 0.0, 127.0 / m)
         tl.store(scale_out_ptr + row1, m / 127.0)
-        q = tl.floor(x * inv + 0.5)
-        q = tl.minimum(tl.maximum(q, -128.0), 127.0)
-        tl.store(output_ptr + offs, q.to(tl.int8), mask=mask)
+        tl.store(output_ptr + offs, _quant_to_int8(x * inv), mask=mask)
 
 
 @triton.jit
@@ -179,9 +179,7 @@ def _quant_dynamic_sym4(
     m = tl.max(tl.abs(x), axis=0)
     inv = tl.where(m == 0.0, 0.0, 127.0 / m)
     tl.store(scale_out_ptr + r0, m / 127.0)
-    q = tl.floor(x * inv + 0.5)
-    q = tl.minimum(tl.maximum(q, -128.0), 127.0)
-    tl.store(output_ptr + offs, q.to(tl.int8), mask=mask)
+    tl.store(output_ptr + offs, _quant_to_int8(x * inv), mask=mask)
 
     if r1 < TOTAL_R:
         offs = r1 * N + tl.arange(0, BLOCK)
@@ -190,9 +188,7 @@ def _quant_dynamic_sym4(
         m = tl.max(tl.abs(x), axis=0)
         inv = tl.where(m == 0.0, 0.0, 127.0 / m)
         tl.store(scale_out_ptr + r1, m / 127.0)
-        q = tl.floor(x * inv + 0.5)
-        q = tl.minimum(tl.maximum(q, -128.0), 127.0)
-        tl.store(output_ptr + offs, q.to(tl.int8), mask=mask)
+        tl.store(output_ptr + offs, _quant_to_int8(x * inv), mask=mask)
 
     if r2 < TOTAL_R:
         offs = r2 * N + tl.arange(0, BLOCK)
@@ -201,9 +197,7 @@ def _quant_dynamic_sym4(
         m = tl.max(tl.abs(x), axis=0)
         inv = tl.where(m == 0.0, 0.0, 127.0 / m)
         tl.store(scale_out_ptr + r2, m / 127.0)
-        q = tl.floor(x * inv + 0.5)
-        q = tl.minimum(tl.maximum(q, -128.0), 127.0)
-        tl.store(output_ptr + offs, q.to(tl.int8), mask=mask)
+        tl.store(output_ptr + offs, _quant_to_int8(x * inv), mask=mask)
 
     if r3 < TOTAL_R:
         offs = r3 * N + tl.arange(0, BLOCK)
@@ -212,9 +206,7 @@ def _quant_dynamic_sym4(
         m = tl.max(tl.abs(x), axis=0)
         inv = tl.where(m == 0.0, 0.0, 127.0 / m)
         tl.store(scale_out_ptr + r3, m / 127.0)
-        q = tl.floor(x * inv + 0.5)
-        q = tl.minimum(tl.maximum(q, -128.0), 127.0)
-        tl.store(output_ptr + offs, q.to(tl.int8), mask=mask)
+        tl.store(output_ptr + offs, _quant_to_int8(x * inv), mask=mask)
 
 
 @triton.jit
@@ -224,7 +216,7 @@ def _quant_dynamic_wide_sym(
     scale_out_ptr,
     N,
 ):
-    # single-pass for 8192 < N <= 16384: seven 2048-wide chunks per row
+    # single-pass for 8192 < N <= 14336: seven 2048-wide chunks per row
     row = tl.program_id(0)
     base = row * N
     o0 = base + tl.arange(0, 2048)
@@ -257,27 +249,13 @@ def _quant_dynamic_wide_sym(
     m = tl.maximum(m, tl.max(tl.abs(x6), axis=0))
     inv = tl.where(m == 0.0, 0.0, 127.0 / m)
     tl.store(scale_out_ptr + row, m / 127.0)
-    q = tl.floor(x0 * inv + 0.5)
-    q = tl.minimum(tl.maximum(q, -128.0), 127.0)
-    tl.store(output_ptr + o0, q.to(tl.int8), mask=k0 < N)
-    q = tl.floor(x1 * inv + 0.5)
-    q = tl.minimum(tl.maximum(q, -128.0), 127.0)
-    tl.store(output_ptr + o1, q.to(tl.int8), mask=k1 < N)
-    q = tl.floor(x2 * inv + 0.5)
-    q = tl.minimum(tl.maximum(q, -128.0), 127.0)
-    tl.store(output_ptr + o2, q.to(tl.int8), mask=k2 < N)
-    q = tl.floor(x3 * inv + 0.5)
-    q = tl.minimum(tl.maximum(q, -128.0), 127.0)
-    tl.store(output_ptr + o3, q.to(tl.int8), mask=k3 < N)
-    q = tl.floor(x4 * inv + 0.5)
-    q = tl.minimum(tl.maximum(q, -128.0), 127.0)
-    tl.store(output_ptr + o4, q.to(tl.int8), mask=k4 < N)
-    q = tl.floor(x5 * inv + 0.5)
-    q = tl.minimum(tl.maximum(q, -128.0), 127.0)
-    tl.store(output_ptr + o5, q.to(tl.int8), mask=k5 < N)
-    q = tl.floor(x6 * inv + 0.5)
-    q = tl.minimum(tl.maximum(q, -128.0), 127.0)
-    tl.store(output_ptr + o6, q.to(tl.int8), mask=k6 < N)
+    tl.store(output_ptr + o0, _quant_to_int8(x0 * inv), mask=k0 < N)
+    tl.store(output_ptr + o1, _quant_to_int8(x1 * inv), mask=k1 < N)
+    tl.store(output_ptr + o2, _quant_to_int8(x2 * inv), mask=k2 < N)
+    tl.store(output_ptr + o3, _quant_to_int8(x3 * inv), mask=k3 < N)
+    tl.store(output_ptr + o4, _quant_to_int8(x4 * inv), mask=k4 < N)
+    tl.store(output_ptr + o5, _quant_to_int8(x5 * inv), mask=k5 < N)
+    tl.store(output_ptr + o6, _quant_to_int8(x6 * inv), mask=k6 < N)
 
 
 def _next_pow2(n):
@@ -293,7 +271,7 @@ def _pick_dyn(N):
     return 4096, False
 
 
-def scaled_int8_quant(input, scale, azp, symmetric):
+def scaled_int8_quant(input, scale=None, azp=None, symmetric=True):
     symmetric = bool(symmetric)
     M, N = input.shape
     if scale is None:
@@ -301,7 +279,7 @@ def scaled_int8_quant(input, scale, azp, symmetric):
         scale_out = torch.empty((M, 1), dtype=torch.float32, device=input.device)
         azp_out = torch.empty((M, 1), dtype=torch.int32, device=input.device)
         if symmetric and N > 8192:
-            if N <= 16384:
+            if N <= 14336:
                 _quant_dynamic_wide_sym[(M,)](
                     input,
                     output,
@@ -347,6 +325,10 @@ def scaled_int8_quant(input, scale, azp, symmetric):
             return output, scale_out, None
         return output, scale_out, azp_out
 
+    if not symmetric and azp is None:
+        raise ValueError(
+            "asymmetric static scaled_int8_quant requires an explicit azp tensor"
+        )
     total = input.numel()
     output = torch.empty((M, N), dtype=torch.int8, device=input.device)
     blk = 8192 if total % 8192 == 0 else 4096
