@@ -123,7 +123,7 @@ LIGHTNING_ATTENTION_SHARED_SOURCES = (
 
 MARLIN_BACKEND_SOURCES = {
     vendor: f"src/flaggems_vllm/runtime/backend/_{vendor}/ops/fused_marlin_moe.py"
-    for vendor in ("hygon", "metax", "mthreads", "nvidia", "thead")
+    for vendor in ("ascend", "hygon", "metax", "mthreads", "nvidia", "thead")
 }
 
 
@@ -324,8 +324,76 @@ EXPLICIT_SOURCE_TO_TESTS = {
     "src/flaggems_vllm/runtime/backend/_hygon/ops/megamoe.py": [
         "tests/test_megamoe.py",
     ],
+    "src/flaggems_vllm/runtime/backend/_ascend/ops/fused_marlin_moe_gemm.py": [
+        "tests/test_fused_marlin_moe.py",
+        "tests/test_fused_marlin_moe_workspace.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_ascend/ops/fused_marlin_moe_weights.py": [
+        "tests/test_fused_marlin_moe.py",
+        "tests/test_fused_marlin_moe_workspace.py",
+    ],
+    "benchmark/ascend_marlin_moe.py": [
+        "tests/test_fused_marlin_moe.py",
+    ],
     "src/flaggems_vllm/runtime/backend/_ascend/ops/attention.py": [
         "tests/test_flash_attn_varlen_func_w8a8_int8.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_ascend/ops/cube_raw_ops.cpp": [
+        "tests/test_flash_mla_with_kvcache_w8a8.py",
+        "tests/test_flash_mla_sparse_fwd_w8a8.py",
+        "tests/test_sparse_attn_sharedkv_fp8.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_ascend/ops/cube_raw_ops.py": [
+        "tests/test_flash_mla_with_kvcache_w8a8.py",
+        "tests/test_flash_mla_sparse_fwd_w8a8.py",
+        "tests/test_sparse_attn_sharedkv_fp8.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_ascend/ops/dequant_e4m3_ue8m0_rows.cpp": [
+        "tests/test_sparse_attn_sharedkv_fp8.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_ascend/ops/mla_vec_raw_ops.cpp": [
+        "tests/test_flash_mla_with_kvcache_w8a8.py",
+        "tests/test_flash_mla_sparse_fwd_w8a8.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_ascend/ops/mla_w8a8_common.py": [
+        "tests/test_flash_mla_with_kvcache_w8a8.py",
+        "tests/test_flash_mla_sparse_fwd_w8a8.py",
+        "tests/test_sparse_attn_sharedkv_fp8.py",
+    ],
+    **{
+        f"src/flaggems_vllm/runtime/backend/_ascend/ops/{name}.py": [
+            "tests/test_flash_mla_with_kvcache_w8a8.py",
+        ]
+        for name in (
+            "flash_mla_with_kvcache_w8a8",
+            "mla_w8a8",
+            "mla_w8a8_cube",
+            "mla_w8a8_window",
+        )
+    },
+    **{
+        f"src/flaggems_vllm/runtime/backend/_ascend/ops/{name}.py": [
+            "tests/test_flash_mla_sparse_fwd_w8a8.py",
+        ]
+        for name in (
+            "flash_mla_sparse_fwd_w8a8",
+            "mla_sparse_w8a8",
+            "mla_sparse_w8a8_common",
+            "mla_sparse_w8a8_single",
+        )
+    },
+    "src/flaggems_vllm/runtime/backend/_ascend/ops/sparse_attn_sharedkv.py": [
+        "tests/test_sparse_attn_sharedkv.py",
+        "tests/test_sparse_attn_sharedkv_fp8.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_ascend/ops/sparse_attn_sharedkv_fp8.py": [
+        "tests/test_sparse_attn_sharedkv_fp8.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_ascend/ops/sparse_attn_sharedkv_fp8_helpers.py": [
+        "tests/test_sparse_attn_sharedkv_fp8.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_ascend/ops/sparse_attn_sharedkv_fp8_kernels.py": [
+        "tests/test_sparse_attn_sharedkv_fp8.py",
     ],
     **{
         f"src/flaggems_vllm/runtime/backend/_ascend/ops/sparse_flash_attention/{name}.py": [
@@ -430,6 +498,12 @@ EXPLICIT_SOURCE_TO_TESTS = {
         "tests/test_flash_mla_sparse_fwd.py",
         "tests/test_glm_state_rows.py",
     ],
+    "src/flaggems_vllm/runtime/backend/_ascend/ops/int8_einsum.py": [
+        "tests/test_int8_einsum.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_ascend/ops/int8_einsum_grouped.py": [
+        "tests/test_int8_einsum.py",
+    ],
     "src/flaggems_vllm/runtime/backend/_kunlunxin/ops/flashmla_sparse.py": [
         "tests/test_flash_mla_sparse_fwd.py",
         "tests/test_glm_state_rows.py",
@@ -471,8 +545,15 @@ EXPLICIT_SOURCE_TO_TESTS = {
     "src/flaggems_vllm/ops/rotary_embedding.py": ["tests/test_apply_rotary_pos_emb.py"],
     "src/flaggems_vllm/ops/fused_moe.py": ["tests/test_fused_experts_impl.py"],
     **{
-        path: ["tests/test_fused_marlin_moe.py"]
-        for path in MARLIN_BACKEND_SOURCES.values()
+        path: (
+            [
+                "tests/test_fused_marlin_moe.py",
+                "tests/test_fused_marlin_moe_workspace.py",
+            ]
+            if vendor == "ascend"
+            else ["tests/test_fused_marlin_moe.py"]
+        )
+        for vendor, path in MARLIN_BACKEND_SOURCES.items()
     },
     "src/flaggems_vllm/ops/fused_marlin_moe.py": ["tests/test_fused_marlin_moe.py"],
     "src/flaggems_vllm/ops/sparse_attention.py": ["tests/test_flash_attention.py"],
@@ -680,8 +761,81 @@ EXPLICIT_SOURCE_TO_BENCHMARKS = {
     "src/flaggems_vllm/runtime/backend/_hygon/ops/megamoe.py": [
         "benchmark/test_megamoe.py",
     ],
+    "src/flaggems_vllm/runtime/backend/_ascend/ops/fused_marlin_moe_gemm.py": [
+        MARLIN_BENCHMARKS["w4a16_int4"],
+        MARLIN_BENCHMARKS["w8a16_int8"],
+    ],
+    "src/flaggems_vllm/runtime/backend/_ascend/ops/fused_marlin_moe_weights.py": [
+        MARLIN_BENCHMARKS["w4a16_int4"],
+        MARLIN_BENCHMARKS["w8a16_int8"],
+    ],
+    MARLIN_BACKEND_SOURCES["ascend"]: [
+        MARLIN_BENCHMARKS["w4a16_int4"],
+        MARLIN_BENCHMARKS["w8a16_int8"],
+    ],
+    "benchmark/ascend_marlin_moe.py": [
+        MARLIN_BENCHMARKS["w4a16_int4"],
+        MARLIN_BENCHMARKS["w8a16_int8"],
+    ],
     "src/flaggems_vllm/runtime/backend/_ascend/ops/attention.py": [
         "benchmark/test_flash_attn_varlen_func_w8a8_int8.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_ascend/ops/cube_raw_ops.cpp": [
+        "benchmark/test_flash_mla_with_kvcache_w8a8.py",
+        "benchmark/test_flash_mla_sparse_fwd_w8a8.py",
+        "benchmark/test_sparse_attn_sharedkv_fp8_perf.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_ascend/ops/cube_raw_ops.py": [
+        "benchmark/test_flash_mla_with_kvcache_w8a8.py",
+        "benchmark/test_flash_mla_sparse_fwd_w8a8.py",
+        "benchmark/test_sparse_attn_sharedkv_fp8_perf.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_ascend/ops/dequant_e4m3_ue8m0_rows.cpp": [
+        "benchmark/test_sparse_attn_sharedkv_fp8_perf.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_ascend/ops/mla_vec_raw_ops.cpp": [
+        "benchmark/test_flash_mla_with_kvcache_w8a8.py",
+        "benchmark/test_flash_mla_sparse_fwd_w8a8.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_ascend/ops/mla_w8a8_common.py": [
+        "benchmark/test_flash_mla_with_kvcache_w8a8.py",
+        "benchmark/test_flash_mla_sparse_fwd_w8a8.py",
+        "benchmark/test_sparse_attn_sharedkv_fp8_perf.py",
+    ],
+    **{
+        f"src/flaggems_vllm/runtime/backend/_ascend/ops/{name}.py": [
+            "benchmark/test_flash_mla_with_kvcache_w8a8.py",
+        ]
+        for name in (
+            "flash_mla_with_kvcache_w8a8",
+            "mla_w8a8",
+            "mla_w8a8_cube",
+            "mla_w8a8_window",
+        )
+    },
+    **{
+        f"src/flaggems_vllm/runtime/backend/_ascend/ops/{name}.py": [
+            "benchmark/test_flash_mla_sparse_fwd_w8a8.py",
+        ]
+        for name in (
+            "flash_mla_sparse_fwd_w8a8",
+            "mla_sparse_w8a8",
+            "mla_sparse_w8a8_common",
+            "mla_sparse_w8a8_single",
+        )
+    },
+    "src/flaggems_vllm/runtime/backend/_ascend/ops/sparse_attn_sharedkv.py": [
+        "benchmark/test_sparse_attn_sharedkv_perf.py",
+        "benchmark/test_sparse_attn_sharedkv_fp8_perf.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_ascend/ops/sparse_attn_sharedkv_fp8.py": [
+        "benchmark/test_sparse_attn_sharedkv_fp8_perf.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_ascend/ops/sparse_attn_sharedkv_fp8_helpers.py": [
+        "benchmark/test_sparse_attn_sharedkv_fp8_perf.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_ascend/ops/sparse_attn_sharedkv_fp8_kernels.py": [
+        "benchmark/test_sparse_attn_sharedkv_fp8_perf.py",
     ],
     **{
         f"src/flaggems_vllm/runtime/backend/_ascend/ops/sparse_flash_attention/{name}.py": [
@@ -743,6 +897,12 @@ EXPLICIT_SOURCE_TO_BENCHMARKS = {
     ],
     "src/flaggems_vllm/runtime/backend/_thead/ops/mhc_shifted_post_pre.py": [
         "benchmark/test_mhc_shifted_post_pre.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_ascend/ops/int8_einsum.py": [
+        "benchmark/test_int8_einsum.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_ascend/ops/int8_einsum_grouped.py": [
+        "benchmark/test_int8_einsum.py",
     ],
     "src/flaggems_vllm/runtime/backend/_nvidia/hopper/ops/w8a8_block_fp8_bmm.py": [
         "benchmark/test_fp8_einsum.py",
@@ -868,6 +1028,18 @@ EXPLICIT_SOURCE_TO_BENCHMARKS = {
         "benchmark/test_fused_moe.py",
     ],
 }
+
+# Map Ascend Cube raw-op sources to int8_einsum CI targets.
+for extension in ("cpp", "py"):
+    cube_source = (
+        f"src/flaggems_vllm/runtime/backend/_ascend/ops/cube_raw_ops.{extension}"
+    )
+    EXPLICIT_SOURCE_TO_TESTS.setdefault(cube_source, []).append(
+        "tests/test_int8_einsum.py"
+    )
+    EXPLICIT_SOURCE_TO_BENCHMARKS.setdefault(cube_source, []).append(
+        "benchmark/test_int8_einsum.py"
+    )
 
 
 def normalize_path(path: str) -> str:
