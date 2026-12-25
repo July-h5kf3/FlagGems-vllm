@@ -123,7 +123,7 @@ LIGHTNING_ATTENTION_SHARED_SOURCES = (
 
 MARLIN_BACKEND_SOURCES = {
     vendor: f"src/flaggems_vllm/runtime/backend/_{vendor}/ops/fused_marlin_moe.py"
-    for vendor in ("hygon", "metax", "mthreads", "nvidia", "thead")
+    for vendor in ("ascend", "hygon", "metax", "mthreads", "nvidia", "thead")
 }
 
 
@@ -323,6 +323,17 @@ EXPLICIT_SOURCE_TO_TESTS = {
     ],
     "src/flaggems_vllm/runtime/backend/_hygon/ops/megamoe.py": [
         "tests/test_megamoe.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_ascend/ops/fused_marlin_moe_gemm.py": [
+        "tests/test_fused_marlin_moe.py",
+        "tests/test_fused_marlin_moe_workspace.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_ascend/ops/fused_marlin_moe_weights.py": [
+        "tests/test_fused_marlin_moe.py",
+        "tests/test_fused_marlin_moe_workspace.py",
+    ],
+    "benchmark/ascend_marlin_moe.py": [
+        "tests/test_fused_marlin_moe.py",
     ],
     "src/flaggems_vllm/runtime/backend/_ascend/ops/attention.py": [
         "tests/test_flash_attn_varlen_func_w8a8_int8.py",
@@ -534,8 +545,15 @@ EXPLICIT_SOURCE_TO_TESTS = {
     "src/flaggems_vllm/ops/rotary_embedding.py": ["tests/test_apply_rotary_pos_emb.py"],
     "src/flaggems_vllm/ops/fused_moe.py": ["tests/test_fused_experts_impl.py"],
     **{
-        path: ["tests/test_fused_marlin_moe.py"]
-        for path in MARLIN_BACKEND_SOURCES.values()
+        path: (
+            [
+                "tests/test_fused_marlin_moe.py",
+                "tests/test_fused_marlin_moe_workspace.py",
+            ]
+            if vendor == "ascend"
+            else ["tests/test_fused_marlin_moe.py"]
+        )
+        for vendor, path in MARLIN_BACKEND_SOURCES.items()
     },
     "src/flaggems_vllm/ops/fused_marlin_moe.py": ["tests/test_fused_marlin_moe.py"],
     "src/flaggems_vllm/ops/sparse_attention.py": ["tests/test_flash_attention.py"],
@@ -742,6 +760,22 @@ EXPLICIT_SOURCE_TO_BENCHMARKS = {
     ],
     "src/flaggems_vllm/runtime/backend/_hygon/ops/megamoe.py": [
         "benchmark/test_megamoe.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_ascend/ops/fused_marlin_moe_gemm.py": [
+        MARLIN_BENCHMARKS["w4a16_int4"],
+        MARLIN_BENCHMARKS["w8a16_int8"],
+    ],
+    "src/flaggems_vllm/runtime/backend/_ascend/ops/fused_marlin_moe_weights.py": [
+        MARLIN_BENCHMARKS["w4a16_int4"],
+        MARLIN_BENCHMARKS["w8a16_int8"],
+    ],
+    MARLIN_BACKEND_SOURCES["ascend"]: [
+        MARLIN_BENCHMARKS["w4a16_int4"],
+        MARLIN_BENCHMARKS["w8a16_int8"],
+    ],
+    "benchmark/ascend_marlin_moe.py": [
+        MARLIN_BENCHMARKS["w4a16_int4"],
+        MARLIN_BENCHMARKS["w8a16_int8"],
     ],
     "src/flaggems_vllm/runtime/backend/_ascend/ops/attention.py": [
         "benchmark/test_flash_attn_varlen_func_w8a8_int8.py",
